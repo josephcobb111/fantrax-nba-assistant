@@ -95,8 +95,8 @@ class InjuryStateStore:
 
 
 def format_injury_alert(team_name: str, changes: list[InjuryChange]) -> str:
-    """Format injury status changes into a compact SMS/iMessage alert."""
-    lines = [f"NBA Injury Update ({team_name}):"]
+    """Format injury status changes with full injury details and readable spacing."""
+    blocks = [f"NBA Injury Update ({team_name}):"]
     for change in changes:
         slot_tag = {
             RosterStatus.ACTIVE: "STARTER",
@@ -104,14 +104,13 @@ def format_injury_alert(team_name: str, changes: list[InjuryChange]) -> str:
             RosterStatus.INJURED_RESERVE: "IR",
         }.get(change.roster_status, change.roster_status.value)
 
-        line = f"- [{slot_tag}] {change.player_name} ({change.nba_team}): " f"{change.previous_status} -> {change.current_status}"
+        line = f"- [{slot_tag}] {change.player_name} ({change.nba_team}): {change.previous_status} -> {change.current_status}"
         if change.return_date:
             line += f" (est. return {change.return_date})"
         if change.comment:
-            snippet = change.comment if len(change.comment) <= 130 else change.comment[:127] + "..."
-            line += f"\n  {snippet}"
-        lines.append(line)
-    return "\n".join(lines)
+            line += f"\n  {change.comment}"
+        blocks.append(line)
+    return "\n\n".join(blocks)
 
 
 class AuthAlertState:

@@ -61,7 +61,7 @@ class InjuryClient:
 
                 status = str(item.get("status") or details.get("fantasyStatus") or nested.get("type") or "Unknown").strip()
                 comment = str(
-                    item.get("shortComment") or nested.get("shortComment") or item.get("longComment") or nested.get("longComment") or ""
+                    item.get("longComment") or nested.get("longComment") or item.get("shortComment") or nested.get("shortComment") or ""
                 ).strip()
                 return_date = details.get("returnDate")
                 injury_type = details.get("type")

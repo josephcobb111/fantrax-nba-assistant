@@ -113,3 +113,49 @@ def test_injury_state_store_diffs_changes_without_spam(tmp_path: Path):
 
     alert_text = format_injury_alert("Hoops Squad", changes4)
     assert "[IR] Kawhi Leonard (LAC): Out -> Healthy" in alert_text
+
+
+def test_injury_prefers_long_comment_and_does_not_truncate():
+    long_blurb = (
+        "Johnson (ankle) has progressed to on-court activities and he'll be re-evaluated in 7-10 days, "
+        "Brad Rowland of the Locked On Podcast Network reports. The Hawks expect him to ramp up into "
+        "contact drills before returning to game action."
+    )
+    payload = {
+        "injuries": [
+            {
+                "abbreviation": "ATL",
+                "injuries": [
+                    {
+                        "status": "Out",
+                        "shortComment": "Short headline only.",
+                        "longComment": long_blurb,
+                        "details": {"type": "Ankle", "returnDate": "2027-01-07"},
+                        "athlete": {"displayName": "Jalen Johnson", "team": {"abbreviation": "ATL"}},
+                    }
+                ],
+            }
+        ]
+    }
+
+    parsed = InjuryClient.parse_espn_injuries(payload)
+    assert parsed["jalen johnson"].comment == long_blurb
+
+    from fantrax_nba_assistant.models import InjuryChange
+
+    alert = format_injury_alert(
+        "My Team",
+        [
+            InjuryChange(
+                player_name="Jalen Johnson",
+                nba_team="ATL",
+                roster_status=RosterStatus.ACTIVE,
+                previous_status="Healthy",
+                current_status="Out",
+                comment=long_blurb,
+                return_date="2027-01-07",
+            )
+        ],
+    )
+    assert long_blurb in alert
+    assert "..." not in alert
