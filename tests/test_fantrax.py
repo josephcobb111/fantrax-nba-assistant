@@ -6,7 +6,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from fantrax_nba_assistant.fantrax import FantraxAPIError, FantraxAuthError, FantraxClient
+from fantrax_nba_assistant.fantrax import FantraxAPIError, FantraxAuthError, FantraxClient, parse_fxea_scoring_weights
 from fantrax_nba_assistant.models import RosterStatus
 from fantrax_nba_assistant.normalize import format_display_name, normalize_player_name, normalize_team_abbrev
 
@@ -38,7 +38,7 @@ def test_name_and_team_normalization():
 def test_get_team_rosters_fxea_merges_player_ids():
     session = MagicMock()
     session.headers = {}
-    session.post.side_effect = [
+    session.get.side_effect = [
         _mock_response(
             {
                 "period": 10,
@@ -71,12 +71,19 @@ def test_get_team_rosters_fxea_merges_player_ids():
         ),
     ]
 
+    league_info = {
+        "rosterInfo": {"positionConstraints": {"C": {"maxActive": 2}}},
+        "rosterPeriods": [{"number": 10, "startDate": "2026-12-28T15:00:00.0-0500"}],
+        "playerInfo": {"p1": {"eligiblePos": "C"}, "p2": {"eligiblePos": "G"}},
+    }
     client = FantraxClient(api_key="dev_key", session=session)
-    rosters = client.get_team_rosters("league123")
+    rosters = client.get_team_rosters("league123", league_info=league_info)
     team = rosters["t1"]
 
     assert team.team_name == "Dunk Dynasty"
     assert team.period == 10
+    assert team.period_label == "Mon Dec 28"
+    assert team.empty_active_slots == ("C",)
     assert len(team.entries) == 2
 
     jokic, curry = team.entries
@@ -86,9 +93,27 @@ def test_get_team_rosters_fxea_merges_player_ids():
 
     assert curry.name == "Stephen Curry"
     assert curry.nba_team == "GSW"
-    assert curry.eligible_positions == ("PG", "SG")
+    assert curry.eligible_positions == ("G",)
     assert curry.roster_status == RosterStatus.RESERVE
-    assert session.post.call_args_list[0].kwargs["json"] == {"leagueId": "league123", "apiKey": "dev_key"}
+    assert session.get.call_args_list[0].kwargs["params"] == {"leagueId": "league123", "apiKey": "dev_key"}
+
+
+def test_parse_fxea_scoring_weights():
+    league_info = {
+        "scoringSystem": {
+            "scoringCategories": {
+                "PLAYER": {
+                    "PTS": {"Default": "points0.66"},
+                    "ST": {"Default": "points5"},
+                    "TO": {"Default": "points-2"},
+                    "3PTM": {"Default": "points2"},
+                    "2DO": {"Default": "points4"},
+                }
+            }
+        }
+    }
+    weights = parse_fxea_scoring_weights(league_info)
+    assert weights == {"PTS": 0.66, "STL": 5.0, "TOV": -2.0, "FG3M": 2.0, "2DO": 4.0}
 
 
 def test_fxpa_not_logged_in_raises_auth_error():
@@ -206,7 +231,7 @@ def test_fxpa_list_teams_and_get_roster():
 def test_missing_api_key_warning_dict_raises_auth_error():
     session = MagicMock()
     session.headers = {}
-    session.post.return_value = _mock_response(
+    session.get.return_value = _mock_response(
         {
             "error": {
                 "onScreen": False,

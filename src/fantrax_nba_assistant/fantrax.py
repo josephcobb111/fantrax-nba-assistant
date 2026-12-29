@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import re
+from datetime import datetime
 from typing import Any
 
 import requests
 
+from fantrax_nba_assistant.config import SCORING_KEY_ALIASES
 from fantrax_nba_assistant.models import PlayerInfo, RosterEntry, RosterStatus, TeamRoster
 from fantrax_nba_assistant.normalize import format_display_name, normalize_team_abbrev, parse_positions
 
@@ -79,10 +81,7 @@ class FantraxClient:
             request_params["apiKey"] = self.api_key
 
         try:
-            if self.api_key:
-                resp = self.session.post(url, json=request_params, timeout=self.timeout)
-            else:
-                resp = self.session.get(url, params=request_params, timeout=self.timeout)
+            resp = self.session.get(url, params=request_params, timeout=self.timeout)
         except requests.RequestException as exc:
             raise FantraxAPIError(f"Network error calling Fantrax {endpoint}: {exc}") from exc
 
@@ -217,6 +216,13 @@ class FantraxClient:
         payload = self._get("getLeagueInfo", {"leagueId": league_id})
         return payload if isinstance(payload, dict) else {}
 
+    def get_league_scoring_weights(self, league_id: str) -> dict[str, float]:
+        """Extract official points-league scoring weights from fxea getLeagueInfo."""
+        if self.uses_web_api:
+            return {}
+        info = self.get_league_info(league_id)
+        return parse_fxea_scoring_weights(info)
+
     def list_teams(self, league_id: str) -> list[tuple[str, str]]:
         """Return a list of (team_id, team_name) tuples for all teams in the league."""
         if self.uses_web_api:
@@ -234,6 +240,7 @@ class FantraxClient:
         league_id: str,
         period: int | None = None,
         players_by_id: dict[str, PlayerInfo] | None = None,
+        league_info: dict[str, Any] | None = None,
     ) -> dict[str, TeamRoster]:
         """Fetch rosters for all teams in the league."""
         if self.uses_web_api:
@@ -250,7 +257,12 @@ class FantraxClient:
         if players_by_id is None:
             players_by_id = self.get_nba_players()
 
-        resolved_period = _safe_int(payload.get("period") or payload.get("periodNumber"))
+        resolved_period = _safe_int(payload.get("period") or payload.get("periodNumber")) or period
+        period_labels = _parse_fxea_period_labels(league_info) if league_info else {}
+        period_label = period_labels.get(resolved_period, "") if resolved_period is not None else ""
+        player_info_map = (league_info.get("playerInfo") or {}) if isinstance(league_info, dict) else {}
+        pos_constraints = ((league_info.get("rosterInfo") or {}).get("positionConstraints") or {}) if isinstance(league_info, dict) else {}
+
         raw_rosters = payload.get("rosters") or {}
         team_rosters: dict[str, TeamRoster] = {}
 
@@ -260,17 +272,28 @@ class FantraxClient:
             team_name = str(team_data.get("teamName") or (team_data.get("team") or {}).get("name") or team_id)
             raw_items = team_data.get("rosterItems") or team_data.get("rosterRows") or []
             entries: list[RosterEntry] = []
+            active_counts_by_pos: dict[str, int] = {}
 
             for item in raw_items:
                 if not isinstance(item, dict):
                     continue
                 pid = str(item.get("id") or item.get("playerId") or "")
                 info = players_by_id.get(pid)
+                league_player = player_info_map.get(pid) if isinstance(player_info_map, dict) else None
                 name = format_display_name(str(item["name"])) if item.get("name") else (info.name if info else f"Unknown ({pid})")
                 nba_team = normalize_team_abbrev(item.get("team")) if item.get("team") else (info.team if info else "")
                 slot_pos = str(item.get("position") or item.get("slotId") or "").strip().upper()
-                eligible = info.positions if (info and info.positions) else parse_positions(slot_pos)
+
+                if isinstance(league_player, dict) and league_player.get("eligiblePos"):
+                    eligible = parse_positions(league_player.get("eligiblePos"))
+                elif info and info.positions:
+                    eligible = info.positions
+                else:
+                    eligible = parse_positions(slot_pos)
+
                 status = RosterStatus.from_raw(item.get("status"))
+                if status == RosterStatus.ACTIVE and slot_pos:
+                    active_counts_by_pos[slot_pos] = active_counts_by_pos.get(slot_pos, 0) + 1
                 salary = _safe_float(item.get("salary"))
 
                 entries.append(
@@ -285,11 +308,22 @@ class FantraxClient:
                     )
                 )
 
+            empty_slots: list[str] = []
+            for pos_name, constraint in pos_constraints.items():
+                if not isinstance(constraint, dict):
+                    continue
+                max_active = _safe_int(constraint.get("maxActive")) or 0
+                pos_key = str(pos_name).strip().upper()
+                missing = max(0, max_active - active_counts_by_pos.get(pos_key, 0))
+                empty_slots.extend([pos_key] * missing)
+
             team_rosters[str(team_id)] = TeamRoster(
                 team_id=str(team_id),
                 team_name=team_name,
                 period=resolved_period,
+                period_label=period_label,
                 entries=entries,
+                empty_active_slots=tuple(empty_slots),
             )
 
         return team_rosters
@@ -399,24 +433,40 @@ class FantraxClient:
                 )
             return rosters
 
-        # Official fxea API path
-        first_roster = self.find_team_roster(
+        # Official fxea API path: fetch league_info and players_by_id ONCE across all days
+        league_info = self.get_league_info(league_id)
+        players_by_id = self.get_nba_players()
+
+        first_rosters = self.get_team_rosters(
             league_id=league_id,
-            team_id=team_id,
-            team_name=team_name,
             period=start_period,
+            players_by_id=players_by_id,
+            league_info=league_info,
         )
+        if not first_rosters:
+            raise FantraxAPIError(f"No rosters returned for league '{league_id}'.")
+        teams = [(r.team_id, r.team_name) for r in first_rosters.values()]
+        resolved_id, _ = _resolve_team_choice(teams, league_id, team_id=team_id, team_name=team_name)
+        first_roster = first_rosters[resolved_id]
+
         rosters = [first_roster]
         if first_roster.period is None or days <= 1:
             return rosters
+
+        period_labels = _parse_fxea_period_labels(league_info)
+        max_known_period = max(period_labels.keys()) if period_labels else (first_roster.period + days - 1)
         for offset in range(1, days):
-            rosters.append(
-                self.find_team_roster(
-                    league_id=league_id,
-                    team_id=first_roster.team_id,
-                    period=first_roster.period + offset,
-                )
+            next_period = first_roster.period + offset
+            if next_period > max_known_period:
+                break
+            day_rosters = self.get_team_rosters(
+                league_id=league_id,
+                period=next_period,
+                players_by_id=players_by_id,
+                league_info=league_info,
             )
+            if resolved_id in day_rosters:
+                rosters.append(day_rosters[resolved_id])
         return rosters
 
     def find_team_roster(
@@ -668,3 +718,44 @@ def _safe_float(value: Any) -> float | None:
         return float(value)
     except (TypeError, ValueError):
         return None
+
+
+def parse_fxea_scoring_weights(league_info: dict[str, Any]) -> dict[str, float]:
+    """Parse official Fantrax points-league weights from getLeagueInfo['scoringSystem']."""
+    scoring_sys = league_info.get("scoringSystem") or {}
+    categories = (scoring_sys.get("scoringCategories") or {}).get("PLAYER") or {}
+    weights: dict[str, float] = {}
+    if not isinstance(categories, dict):
+        return weights
+
+    for raw_cat, value_map in categories.items():
+        if not isinstance(value_map, dict):
+            continue
+        raw_val = value_map.get("Default") or next(iter(value_map.values()), None)
+        if not raw_val:
+            continue
+        text = str(raw_val).strip()
+        if text.lower().startswith("points"):
+            num = _safe_float(text[6:].strip())
+            if num is not None:
+                key = SCORING_KEY_ALIASES.get(str(raw_cat).upper(), str(raw_cat).upper())
+                weights[key] = num
+    return weights
+
+
+def _parse_fxea_period_labels(league_info: dict[str, Any]) -> dict[int, str]:
+    """Map Fantrax rosterPeriod numbers to short date labels like 'Mon Dec 28'."""
+    labels: dict[int, str] = {}
+    for item in league_info.get("rosterPeriods") or []:
+        if not isinstance(item, dict):
+            continue
+        num = _safe_int(item.get("number"))
+        start_str = str(item.get("startDate") or "")
+        if num is None or len(start_str) < 10:
+            continue
+        try:
+            dt = datetime.strptime(start_str[:10], "%Y-%m-%d")
+            labels[num] = f"{dt.strftime('%a %b')} {dt.day}"
+        except ValueError:
+            continue
+    return labels

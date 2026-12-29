@@ -278,9 +278,27 @@ def cmd_validate_scoring(
     *,
     tolerance: float | None = None,
 ) -> int:
-    """Compare manual LeagueGameLog season FP/G against Fantrax's reported FP/G."""
+    """Compare manual LeagueGameLog season FP/G against Fantrax's reported FP/G and official weights."""
     league_id = _require_league_id(cfg)
-    roster = fantrax.find_team_roster(
+
+    # When using official fxea API, also verify config.yaml weights directly against Fantrax's scoringSystem
+    if not fantrax.uses_web_api:
+        official_weights = fantrax.get_league_scoring_weights(league_id)
+        if official_weights:
+            mismatches = [
+                f"  {cat}: config={cfg.scoring.get(cat)} vs Fantrax={val}"
+                for cat, val in sorted(official_weights.items())
+                if cfg.scoring.get(cat) != val
+            ]
+            if mismatches:
+                print("Official Fantrax scoring weight mismatches vs config.yaml:")
+                print("\n".join(mismatches))
+            else:
+                print(f"Official Fantrax scoring weights match config.yaml ({len(official_weights)} categories verified)!\n")
+
+    # Fantrax FP/G per player is exposed by /fxpa/req; use cookie client when available for FP/G dual-check
+    fxpa_client = FantraxClient(cookie=cfg.fantrax_cookie) if cfg.fantrax_cookie else fantrax
+    roster = fxpa_client.find_team_roster(
         league_id=league_id,
         team_id=cfg.team_id,
         team_name=cfg.team_name,
