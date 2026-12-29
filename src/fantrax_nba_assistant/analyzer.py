@@ -580,18 +580,8 @@ def analyze_daily_roster(
                     slot_moves=slot_moves,
                 )
             )
-        elif starter_ev.upcoming_games > 0:
-            issues.append(
-                DailySwapIssue(
-                    issue_type="INJURED_STARTER",
-                    starter_player=starter_ev,
-                    bench_player=None,
-                    fppg_gain=0.0,
-                    reason=f"{starter_ev.entry.name} is {status_label} in [{slot_name}] (no healthy playing bench swap)",
-                )
-            )
 
-    # Also warn on Questionable / Day-To-Day active starters who have a game today
+    # Also warn on Questionable / Day-To-Day active starters when a healthy playing backup exists
     for idx, (slot_name, starter_ev) in enumerate(working_starters):
         if not starter_ev.is_questionable or starter_ev.upcoming_games == 0:
             continue
@@ -606,16 +596,17 @@ def analyze_daily_roster(
                 backup = bench_ev
                 backup_moves = res[1]
                 break
-        issues.append(
-            DailySwapIssue(
-                issue_type="INJURED_STARTER",
-                starter_player=starter_ev,
-                bench_player=backup,
-                fppg_gain=round(backup.fppg, 1) if backup else 0.0,
-                reason=f"{starter_ev.entry.name} is {status_label} in [{slot_name}]",
-                slot_moves=backup_moves,
+        if backup is not None:
+            issues.append(
+                DailySwapIssue(
+                    issue_type="INJURED_STARTER",
+                    starter_player=starter_ev,
+                    bench_player=backup,
+                    fppg_gain=round(backup.fppg, 1),
+                    reason=f"{starter_ev.entry.name} is {status_label} in [{slot_name}]",
+                    slot_moves=backup_moves,
+                )
             )
-        )
 
     # 2. Idle starters (NO game today) while a healthy bench player HAS a game today
     for idx in range(len(working_starters)):

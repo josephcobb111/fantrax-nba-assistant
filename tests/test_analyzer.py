@@ -298,3 +298,68 @@ def test_daily_auto_roster_handles_flex_slot_shuffle():
     assert issue.bench_player is not None and issue.bench_player.entry.name == "Big Center"
     assert issue.starter_player is not None and issue.starter_player.entry.name == "Weak PG"
     assert "move Flex Star C->PG" in issue.slot_moves
+
+
+def test_daily_auto_roster_skips_injured_starter_without_replacement():
+    from fantrax_nba_assistant.analyzer import analyze_daily_roster
+
+    roster = TeamRoster(
+        team_id="t1",
+        team_name="No Bench Test",
+        period=71,
+        period_label="Tue Dec 29",
+        entries=[
+            RosterEntry(
+                "p1",
+                "Jalen Johnson",
+                "ATL",
+                "F",
+                ("F",),
+                RosterStatus.ACTIVE,
+                opponent="CHI Tue 7:00PM",
+                has_game=True,
+                fantrax_injury_status="Out",
+            ),
+            RosterEntry(
+                "p2",
+                "Kyshawn George",
+                "WAS",
+                "G",
+                ("G",),
+                RosterStatus.ACTIVE,
+                opponent="@TOR Tue 7:30PM",
+                has_game=True,
+                fantrax_injury_status="Day-To-Day",
+            ),
+            # Only bench forward has NO game today
+            RosterEntry("p3", "RJ Barrett", "TOR", "F", ("F",), RosterStatus.RESERVE, opponent="", has_game=False),
+            # Only bench guard is ALSO Out
+            RosterEntry(
+                "p4",
+                "Tyrese Haliburton",
+                "IND",
+                "G",
+                ("G",),
+                RosterStatus.RESERVE,
+                opponent="LAC Tue 7:00PM",
+                has_game=True,
+                fantrax_injury_status="Out",
+            ),
+        ],
+    )
+    stats = {
+        "jalen johnson": PlayerStats("Jalen Johnson", "ATL", 14, recent_fppg=40.9),
+        "kyshawn george": PlayerStats("Kyshawn George", "WAS", 14, recent_fppg=35.4),
+        "rj barrett": PlayerStats("RJ Barrett", "TOR", 14, recent_fppg=31.9),
+        "tyrese haliburton": PlayerStats("Tyrese Haliburton", "IND", 8, recent_fppg=43.8),
+    }
+
+    audit = analyze_daily_roster(
+        roster=roster,
+        stats_by_name=stats,
+        injuries_by_name={},
+        scoring=DEFAULT_SCORING,
+        analysis_config=AnalysisConfig(),
+    )
+    assert not audit.has_alerts
+    assert audit.issues == []
