@@ -1,0 +1,82 @@
+name: Fantrax NBA Injury Monitor
+
+on:
+  schedule:
+    # Run every 2 hours (UTC); alerts are only emailed when a rostered player's status changes
+    - cron: "0 */2 * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Print alerts to workflow logs without emailing or updating cached state"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fantrax-injury-check
+  cancel-in-progress: false
+
+jobs:
+  injury-check:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install package
+        run: pip install .
+
+      - name: Restore injury alert state
+        uses: actions/cache/restore@v4
+        with:
+          path: state
+          key: fantrax-injury-state-${{ github.run_id }}
+          restore-keys: |
+            fantrax-injury-state-
+
+      - name: Write optional custom config.yaml
+        env:
+          CONFIG_YAML: ${{ secrets.CONFIG_YAML }}
+        run: |
+          if [ -n "$CONFIG_YAML" ]; then
+            printf '%s\n' "$CONFIG_YAML" > config.yaml
+          fi
+
+      - name: Run injury check
+        env:
+          FANTRAX_LEAGUE_ID: ${{ secrets.FANTRAX_LEAGUE_ID }}
+          FANTRAX_API_KEY: ${{ secrets.FANTRAX_API_KEY }}
+          FANTRAX_TEAM_ID: ${{ secrets.FANTRAX_TEAM_ID }}
+          FANTRAX_TEAM_NAME: ${{ secrets.FANTRAX_TEAM_NAME }}
+          FANTRAX_COOKIE: ${{ secrets.FANTRAX_COOKIE }}
+          NOTIFY_CHANNEL: email
+          SMTP_HOST: ${{ secrets.SMTP_HOST }}
+          SMTP_PORT: ${{ secrets.SMTP_PORT }}
+          SMTP_USERNAME: ${{ secrets.SMTP_USERNAME }}
+          SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
+          EMAIL_FROM: ${{ secrets.EMAIL_FROM }}
+          EMAIL_TO: ${{ secrets.EMAIL_TO }}
+          EMAIL_SUBJECT_PREFIX: ${{ secrets.EMAIL_SUBJECT_PREFIX }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          if [ "$DRY_RUN" = "true" ]; then
+            fantrax-nba injury-check --dry-run
+          else
+            fantrax-nba injury-check
+          fi
+
+      - name: Save updated injury alert state
+        if: ${{ always() && inputs.dry_run != true && hashFiles('state/**') != '' }}
+        uses: actions/cache/save@v4
+        with:
+          path: state
+          key: fantrax-injury-state-${{ github.run_id }}

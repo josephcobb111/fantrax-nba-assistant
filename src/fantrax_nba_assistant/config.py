@@ -79,8 +79,15 @@ class AnalysisConfig:
 class NotificationConfig:
     """Notification channel and credentials loaded from environment variables."""
 
-    channel: str = "imessage"  # imessage | twilio | console
+    channel: str = "imessage"  # imessage | email | twilio | console
     imessage_recipient: str = ""
+    smtp_host: str = "smtp.gmail.com"
+    smtp_port: int = 587
+    smtp_username: str = ""
+    smtp_password: str = ""
+    email_from: str = ""
+    email_to: str = ""
+    email_subject_prefix: str = "[Fantrax NBA]"
     twilio_account_sid: str = ""
     twilio_auth_token: str = ""
     twilio_from_number: str = ""
@@ -151,9 +158,24 @@ def load_config(
     state_raw = yaml_data.get("state") or {}
     injury_state_path = Path(state_raw.get("injury_state_path", "state/injury_state.json"))
 
+    smtp_port_raw = os.getenv("SMTP_PORT", "").strip()
+    smtp_port = int(smtp_port_raw) if smtp_port_raw else 587
+    smtp_host = os.getenv("SMTP_HOST", "").strip() or "smtp.gmail.com"
+    smtp_username = os.getenv("SMTP_USERNAME", "").strip()
+    email_from = os.getenv("EMAIL_FROM", "").strip() or smtp_username
+    email_to = os.getenv("EMAIL_TO", "").strip() or smtp_username
+    email_subject_prefix = os.getenv("EMAIL_SUBJECT_PREFIX", "").strip() or "[Fantrax NBA]"
+
     notifications = NotificationConfig(
         channel=os.getenv("NOTIFY_CHANNEL", "imessage").strip().lower(),
         imessage_recipient=os.getenv("IMESSAGE_RECIPIENT", "").strip(),
+        smtp_host=smtp_host,
+        smtp_port=smtp_port,
+        smtp_username=smtp_username,
+        smtp_password=os.getenv("SMTP_PASSWORD", "").strip(),
+        email_from=email_from,
+        email_to=email_to,
+        email_subject_prefix=email_subject_prefix,
         twilio_account_sid=os.getenv("TWILIO_ACCOUNT_SID", "").strip(),
         twilio_auth_token=os.getenv("TWILIO_AUTH_TOKEN", "").strip(),
         twilio_from_number=os.getenv("TWILIO_FROM_NUMBER", "").strip(),

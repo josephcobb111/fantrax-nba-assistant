@@ -6,7 +6,7 @@
 A Python CLI and analytics assistant for **Fantrax Fantasy Basketball (NBA) Points Leagues** that:
 
 1. **Audits your daily lineups over the upcoming week** (`lineup-check`) to catch Fantrax auto-roster blind spots—empty active slots, injured or non-playing starters when a healthy playing bench replacement exists, and lower-FP/G starters ahead of higher-scoring position-compatible bench players (using exact bipartite slot matching and period-date-aligned NBA schedules).
-2. **Monitors NBA injury updates** (`injury-check`) via ESPN's live injury feed and texts you over **macOS iMessage** (zero extra accounts) or **Twilio SMS** whenever a rostered player's status changes—with stateful deduplication and one-time auth-expiry alerts.
+2. **Monitors NBA injury updates** (`injury-check`) via ESPN's live injury feed and alerts you over **Email (SMTP / Gmail)**, **macOS iMessage** (zero extra accounts), or **Twilio SMS** whenever a rostered player's status changes—with stateful deduplication and one-time auth-expiry alerts.
 3. **Dual-validates your league's custom scoring** (`validate-scoring`) by checking Fantrax's official scoring weights and comparing manual `nba_api` game-log FP/G (including `OREB` and mutually exclusive `2DO`/`3D`/`4D` bonuses) against Fantrax's reported `FP/G`.
 4. **Computes player floor, ceiling, and volatility** (`volatility`) across the NBA or filtered to your roster, with optional CSV export.
 5. **Evaluates proposed trades** (`trade-check`) using your league's exact scoring, volatility, injury risk, positional impact, real waiver-wire pickup or drop suggestions for uneven deals (e.g., 3-for-2 or 2-for-1), and strict-upgrade counter-offer suggestions (`--counters`).
@@ -49,9 +49,10 @@ fantrax-nba doctor
 
 4. Copy your `FANTRAX_TEAM_ID` (or `FANTRAX_TEAM_NAME`) into `.env`, and edit `config.yaml` to match your league's exact points scoring weights (`PTS`, `REB`, `OREB`, `AST`, `STL`, `BLK`, `TOV`, `FG3M`, `FGM`, `FGA`, `FTM`, `2DO`, `3D`, `4D`, `TF`, `FF`, `EJ`) and `target_roster` (e.g., `G: 6, F: 6, C: 3`).
 
-### 2. Set up macOS iMessage or Twilio SMS
+### 2. Set up notifications (Email, macOS iMessage, or Twilio SMS)
 
-* **macOS iMessage (easiest on Mac):** Set `NOTIFY_CHANNEL=imessage` and `IMESSAGE_RECIPIENT=+15551234567` (or Apple ID email) in `.env`, then run `fantrax-nba test-notify`.
+* **Email via SMTP (recommended for cloud / GitHub Actions):** Set `NOTIFY_CHANNEL=email`, `SMTP_USERNAME=you@gmail.com`, and `SMTP_PASSWORD=<16-char Gmail App Password>` in `.env` (defaults to `smtp.gmail.com:587` and sends to `SMTP_USERNAME` unless `EMAIL_TO` is set), then run `fantrax-nba test-notify`.
+* **macOS iMessage (easiest for local Mac alerts):** Set `NOTIFY_CHANNEL=imessage` and `IMESSAGE_RECIPIENT=+15551234567` (or Apple ID email) in `.env`, then run `fantrax-nba test-notify`.
 * **Twilio SMS:** Set `NOTIFY_CHANNEL=twilio` and fill in `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, `TWILIO_FROM_NUMBER`, and `TWILIO_TO_NUMBER` in `.env`.
 
 ---
@@ -87,7 +88,32 @@ fantrax-nba balance-check [--days 28] [--fppg-source recent|season|fantrax]
 
 ---
 
-## Automate on macOS (`launchd`)
+## Automate in the Cloud via GitHub Actions (Recommended — runs while your computer is off)
+
+Two scheduled GitHub Actions workflows are included in `.github/workflows/`:
+
+1. **Injury Monitor (`.github/workflows/injury-check.yml`):** Runs every **2 hours**, persists `state/injury_state.json` via GitHub Actions Cache (nothing committed to the repo), and emails you only when a rostered player's injury status changes.
+2. **Weekly Lineup Check (`.github/workflows/weekly-lineup.yml`):** Runs every **Monday at 14:00 UTC** (9:00 AM EST / 10:00 AM EDT) and emails a weekly lineup audit (`--always-notify`).
+
+### Setup (Settings → Secrets and variables → Actions → New repository secret)
+
+Add these **required** secrets:
+
+| Secret | Value |
+| --- | --- |
+| `FANTRAX_LEAGUE_ID` | Your Fantrax league ID |
+| `FANTRAX_API_KEY` | Your Fantrax Developer API key |
+| `FANTRAX_TEAM_ID` | Your Fantrax team ID (or set `FANTRAX_TEAM_NAME`) |
+| `SMTP_USERNAME` | Your Gmail address (e.g. `you@gmail.com`) |
+| `SMTP_PASSWORD` | Your 16-character [Google App Password](https://myaccount.google.com/apppasswords) |
+
+Optional secrets (only needed if overriding defaults): `EMAIL_TO` (defaults to `SMTP_USERNAME`), `EMAIL_FROM`, `SMTP_HOST` (default `smtp.gmail.com`), `SMTP_PORT` (default `587`), `EMAIL_SUBJECT_PREFIX` (default `[Fantrax NBA]`), `FANTRAX_COOKIE`, and `CONFIG_YAML` (full YAML override if your scoring differs from `config.example.yaml`).
+
+Test anytime from the **Actions** tab → select a workflow → **Run workflow** (with optional `dry_run` checkbox).
+
+---
+
+## Automate Locally on macOS (`launchd`)
 
 Two example `launchd` templates are provided in `scripts/`:
 

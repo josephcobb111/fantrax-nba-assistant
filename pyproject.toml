@@ -93,6 +93,8 @@ where = ["src"]
 # CHECK-MANIFEST ----------------------------------------------------------------------------------
 [tool.check-manifest]
 ignore = [
+    ".github",
+    ".github/**",
     "docs",
     "docs/**",
     "notebooks",
