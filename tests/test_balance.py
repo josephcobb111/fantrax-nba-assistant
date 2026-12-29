@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+from datetime import date
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 from fantrax_nba_assistant.balance import analyze_roster_balance, format_balance_report
 from fantrax_nba_assistant.cli import main
-from fantrax_nba_assistant.models import PlayerStats, RosterEntry, RosterStatus, TeamRoster
+from fantrax_nba_assistant.models import InjuryReport, PlayerStats, RosterEntry, RosterStatus, TeamRoster
 
 
 def _imbalanced_roster() -> TeamRoster:
@@ -135,6 +136,7 @@ def test_balance_include_ir_enforces_roster_cap_and_manual_drop():
         target_roster={"G": 3, "F": 3},
         max_roster_size=6,
         include_ir=True,
+        use_return_dates=False,
     )
     assert len(res_auto.players) == 6
     assert any("Guard Five" in d and "auto-dropped" in d for d in res_auto.dropped_players)
@@ -151,7 +153,44 @@ def test_balance_include_ir_enforces_roster_cap_and_manual_drop():
         max_roster_size=6,
         drop_queries=["Forward One"],
         include_ir=True,
+        use_return_dates=False,
     )
     assert len(res_manual.players) == 6
     assert any("Forward One (manual)" in d for d in res_manual.dropped_players)
     assert all(u.name != "Forward One" for u in res_manual.players)
+
+
+def test_balance_return_date_aware_keeps_dropped_player_until_ir_returns():
+    # 7-day window starting 2027-01-01; IR Star Guard returns on 2027-01-05 (day index 4)
+    # So days 0..3 (4 days) have the original 6 players, and on day 4..6 (3 days) IR Star Guard plays & weakest drops!
+    all_teams = {"T1", "T2", "T3", "T4", "T5", "T6", "T8"}
+    daily_schedule = [all_teams for _ in range(7)]
+
+    roster = _imbalanced_roster()
+    roster.entries.append(RosterEntry("g_ir", "IR Star Guard", "T8", "G", ("G",), RosterStatus.INJURED_RESERVE))
+    stats = _imbalanced_stats()
+    stats["ir star guard"] = PlayerStats("IR Star Guard", "T8", 14, recent_fppg=60.0, season_fppg=60.0)
+    injuries = {
+        "ir star guard": InjuryReport("IR Star Guard", "T8", "Out", "Knee", return_date="2027-01-05"),
+    }
+
+    res = analyze_roster_balance(
+        roster=roster,
+        stats_by_name=stats,
+        injuries_by_name=injuries,
+        daily_playing_teams=daily_schedule,
+        active_limits={"G": 2, "F": 2},
+        target_roster={"G": 3, "F": 3},
+        max_roster_size=6,
+        use_return_dates=True,
+        start_date=date(2027, 1, 1),
+    )
+
+    ir_u = next(u for u in res.players if u.name == "IR Star Guard")
+    g5_u = next(u for u in res.players if u.name == "Guard Five")
+    # IR Star Guard only plays days 4, 5, 6 -> 3 games
+    assert ir_u.scheduled_games == 3
+    assert ir_u.started_games == 3
+    # Guard Five was kept for days 0, 1, 2, 3 (4 days) and dropped on 2027-01-05!
+    assert g5_u.scheduled_games == 4
+    assert any("2027-01-05: auto-drop Guard Five" in ev for ev in res.timeline_events)

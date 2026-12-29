@@ -120,12 +120,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_bal.add_argument(
         "--include-ir",
         action="store_true",
-        help="Include IR players as healthy (auto-drops lowest-marginal player to enforce league roster cap)",
+        help="Also activate IR players without an ESPN return date (in steady-state mode, activates all IR Day 1)",
+    )
+    p_bal.add_argument(
+        "--steady-state",
+        action="store_true",
+        help="Ignore ESPN return dates and simulate a fixed roster from Day 1",
     )
     p_bal.add_argument(
         "--drop",
         default="",
-        help="Comma-separated players to drop in the simulation (e.g. 'Vucevic' or 'Fears')",
+        help="Comma-separated players to drop when activating IR (e.g. 'Vucevic' or 'Fears')",
     )
     p_bal.add_argument(
         "--fppg-source",
@@ -481,6 +486,7 @@ def cmd_balance_check(
     *,
     days: int | None = None,
     include_ir: bool = False,
+    steady_state: bool = False,
     drop: str = "",
     fppg_source: str | None = None,
 ) -> int:
@@ -539,6 +545,9 @@ def cmd_balance_check(
     injuries = injuries_client.get_nba_injuries()
     daily_teams = nba_stats.get_daily_playing_teams(days=sim_days)
 
+    use_return_dates = not steady_state
+    enforce_cap = max_roster_size if (use_return_dates or include_ir) else None
+
     result = analyze_roster_balance(
         roster=all_rosters[my_team_id],
         stats_by_name=stats_by_name,
@@ -546,10 +555,11 @@ def cmd_balance_check(
         daily_playing_teams=daily_teams,
         active_limits=active_limits or None,
         target_roster=cfg.analysis.target_roster,
-        max_roster_size=max_roster_size if include_ir else None,
+        max_roster_size=enforce_cap,
         drop_queries=drop_list,
         fppg_source=source,
         include_ir=include_ir,
+        use_return_dates=use_return_dates,
         all_rosters=all_rosters,
         player_positions_by_name=player_positions_by_name,
     )
@@ -619,6 +629,7 @@ def main(argv: list[str] | None = None) -> int:
                 injuries_client,
                 days=args.days,
                 include_ir=args.include_ir,
+                steady_state=args.steady_state,
                 drop=args.drop,
                 fppg_source=args.fppg_source,
             )

@@ -1,8 +1,9 @@
-"""Roster positional balance simulator and counterfactual rebalance analyzer."""
+"""Roster positional balance simulator with return-date-aware timeline and counterfactual rebalance."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import date, timedelta
 from statistics import median
 
 from fantrax_nba_assistant.analyzer import can_fill_slot
@@ -22,6 +23,26 @@ class SimPlayer:
     fppg: float
     is_ir: bool = False
     is_out: bool = False
+    available_from: date | None = None
+    dropped_on: date | None = None
+
+    def is_available_on(self, day: date) -> bool:
+        """Return True if the player is on the active roster and healthy on `day`."""
+        if self.is_out:
+            return False
+        if self.available_from is not None and day < self.available_from:
+            return False
+        if self.dropped_on is not None and day >= self.dropped_on:
+            return False
+        return True
+
+    def is_rostered_non_ir_on(self, day: date) -> bool:
+        """Return True if the player occupies one of the non-IR roster spots on `day`."""
+        if self.dropped_on is not None and day >= self.dropped_on:
+            return False
+        if self.is_ir:
+            return self.available_from is not None and day >= self.available_from
+        return True
 
 
 @dataclass(frozen=True)
@@ -88,10 +109,21 @@ class BalanceAnalysisResult:
     total_stranded_fp_week: float
     total_benched_games: int
     total_empty_slot_days: int
+    use_return_dates: bool = True
+    timeline_events: list[str] = field(default_factory=list)
     dropped_players: list[str] = field(default_factory=list)
     positions: list[PositionBalanceSummary] = field(default_factory=list)
     players: list[PlayerUtilization] = field(default_factory=list)
     scenarios: list[RebalanceScenario] = field(default_factory=list)
+
+
+def _parse_iso_date(raw: str | None) -> date | None:
+    if not raw:
+        return None
+    try:
+        return date.fromisoformat(str(raw).strip()[:10])
+    except ValueError:
+        return None
 
 
 def _expand_slots(active_limits: dict[str, int]) -> list[str]:
@@ -138,17 +170,16 @@ def simulate_schedule(
     players: list[SimPlayer],
     daily_playing_teams: list[set[str]],
     active_limits: dict[str, int],
+    *,
+    start_date: date | None = None,
 ) -> tuple[
     float,
     float,
     dict[str, dict[str, float]],
     dict[str, int],
 ]:
-    """Simulate optimal daily lineups across `daily_playing_teams`.
-
-    Returns:
-        total_captured_fpts, total_stranded_fpts, per_player_metrics, empty_slot_days_by_pos
-    """
+    """Simulate optimal daily lineups across `daily_playing_teams` respecting return/drop dates."""
+    base_date = start_date or date.today()
     slots = _expand_slots(active_limits)
     per_player: dict[str, dict[str, float]] = {
         p.name: {"sched": 0.0, "starts": 0.0, "benched": 0.0, "captured": 0.0, "stranded": 0.0} for p in players
@@ -157,8 +188,9 @@ def simulate_schedule(
     total_captured = 0.0
     total_stranded = 0.0
 
-    for teams_today in daily_playing_teams:
-        playing = [p for p in players if p.nba_team in teams_today and not p.is_out]
+    for offset, teams_today in enumerate(daily_playing_teams):
+        day = base_date + timedelta(days=offset)
+        playing = [p for p in players if p.nba_team in teams_today and p.is_available_on(day)]
         started, benched, unused = _match_day_optimal(playing, slots)
 
         for p in started:
@@ -190,9 +222,12 @@ def _median_swap_gain_fp_week(
     active_limits: dict[str, int],
     baseline_captured_fpts: float,
     candidate_teams: list[str],
+    *,
+    start_date: date,
 ) -> float:
     """Compute median weekly FP gain of replacing `remove_name` with a `new_pos` player of `new_fppg`."""
     weeks = max(len(daily_playing_teams) / 7.0, 1e-6)
+    removed = next((p for p in base_players if p.name == remove_name), None)
     without_player = [p for p in base_players if p.name != remove_name]
     gains: list[float] = []
 
@@ -203,8 +238,14 @@ def _median_swap_gain_fp_week(
             primary_pos=new_pos,
             eligible_positions=(new_pos,),
             fppg=new_fppg,
+            dropped_on=removed.dropped_on if removed else None,
         )
-        cap, _, _, _ = simulate_schedule(without_player + [incoming], daily_playing_teams, active_limits)
+        cap, _, _, _ = simulate_schedule(
+            without_player + [incoming],
+            daily_playing_teams,
+            active_limits,
+            start_date=start_date,
+        )
         gains.append((cap - baseline_captured_fpts) / weeks)
 
     return round(median(gains), 2) if gains else 0.0
@@ -219,6 +260,8 @@ def _solve_breakeven_fppg(
     active_limits: dict[str, int],
     baseline_captured_fpts: float,
     candidate_teams: list[str],
+    *,
+    start_date: date,
 ) -> float:
     """Binary-search the FP/G at `new_pos` that yields 0.0 net weekly FP gain vs. keeping `remove_name`."""
     lo = 0.0
@@ -234,6 +277,7 @@ def _solve_breakeven_fppg(
             active_limits=active_limits,
             baseline_captured_fpts=baseline_captured_fpts,
             candidate_teams=candidate_teams,
+            start_date=start_date,
         )
         if gain < 0.0:
             lo = mid
@@ -254,35 +298,34 @@ def analyze_roster_balance(
     drop_queries: list[str] | None = None,
     fppg_source: str = "recent",
     include_ir: bool = False,
+    use_return_dates: bool = True,
+    start_date: date | None = None,
     all_rosters: dict[str, TeamRoster] | None = None,
     player_positions_by_name: dict[str, tuple[str, ...]] | None = None,
 ) -> BalanceAnalysisResult:
-    """Simulate multi-week roster utilization, bench overflow, marginal value, and positional swaps."""
+    """Simulate multi-week roster utilization, return-date timeline, bench overflow, and rebalance impact."""
     limits = dict(active_limits or {"G": 4, "F": 4, "C": 2})
     targets = dict(target_roster or {"G": 6, "F": 6, "C": 3})
+    base_date = start_date or date.today()
     days_count = len(daily_playing_teams)
+    end_date = base_date + timedelta(days=max(days_count - 1, 0))
     weeks = max(days_count / 7.0, 1e-6)
     out_statuses = {"OUT", "O", "SUSPENDED", "INJ", "IR"}
 
-    explicit_drop_keys: set[str] = set()
-    dropped_notes: list[str] = []
-    for query in drop_queries or []:
-        resolved_key = resolve_player_name(query, stats_by_name, {roster.team_id: roster})
-        explicit_drop_keys.add(resolved_key)
+    explicit_drop_keys: list[str] = [resolve_player_name(q, stats_by_name, {roster.team_id: roster}) for q in (drop_queries or [])]
+    explicit_drop_set = set(explicit_drop_keys)
 
+    timeline_events: list[str] = []
+    dropped_notes: list[str] = []
     sim_players: list[SimPlayer] = []
+
     for entry in roster.entries:
         is_ir = entry.roster_status == RosterStatus.INJURED_RESERVE
-        if is_ir and not include_ir:
-            continue
-
         key = normalize_player_name(entry.name)
-        if key in explicit_drop_keys:
-            dropped_notes.append(f"{entry.name} (manual)")
-            continue
         stats = stats_by_name.get(key)
         injury = injuries_by_name.get(key)
-        is_out = not include_ir and injury is not None and injury.status.strip().upper() in out_statuses
+        ret_date = _parse_iso_date(injury.return_date if injury else None)
+        is_hard_out = injury is not None and injury.status.strip().upper() in out_statuses
 
         fppg = 0.0
         if fppg_source == "season" and stats and stats.season_fppg is not None:
@@ -296,52 +339,239 @@ def analyze_roster_balance(
         elif entry.fantrax_fppg is not None:
             fppg = entry.fantrax_fppg
 
-        if fppg <= 0:
-            continue
-
         primary = entry.eligible_positions[0] if entry.eligible_positions else entry.slot_position
         eligible = entry.eligible_positions if entry.eligible_positions else ((primary,) if primary else ())
         nba_team = entry.nba_team or (stats.nba_team if stats else "")
-        sim_players.append(
-            SimPlayer(
-                name=entry.name,
-                nba_team=nba_team,
-                primary_pos=primary,
-                eligible_positions=eligible,
-                fppg=round(fppg, 2),
-                is_ir=is_ir,
-                is_out=is_out,
+
+        if use_return_dates:
+            if is_ir:
+                # Only activate IR players whose expected return falls inside the simulation window
+                if ret_date is not None and ret_date <= end_date:
+                    eff_ret = max(ret_date, base_date)
+                    if fppg <= 0:
+                        timeline_events.append(
+                            f"{eff_ret.isoformat()}: {entry.name} ({primary}) est. return from IR (0 games played — excluded from FP/G sim)"
+                        )
+                        continue
+                    sim_players.append(
+                        SimPlayer(
+                            name=entry.name,
+                            nba_team=nba_team,
+                            primary_pos=primary,
+                            eligible_positions=eligible,
+                            fppg=round(fppg, 2),
+                            is_ir=True,
+                            is_out=False,
+                            available_from=eff_ret,
+                        )
+                    )
+                    timeline_events.append(f"{eff_ret.isoformat()}: {entry.name} ({primary}) returns from IR")
+                elif include_ir and fppg > 0:
+                    sim_players.append(
+                        SimPlayer(
+                            name=entry.name,
+                            nba_team=nba_team,
+                            primary_pos=primary,
+                            eligible_positions=eligible,
+                            fppg=round(fppg, 2),
+                            is_ir=True,
+                            is_out=False,
+                            available_from=base_date,
+                        )
+                    )
+                    timeline_events.append(f"{base_date.isoformat()}: {entry.name} ({primary}) activated from IR (no return date)")
+                continue
+
+            # Non-IR player
+            if fppg <= 0:
+                continue
+            if is_hard_out:
+                if ret_date is not None and ret_date <= end_date:
+                    eff_ret = max(ret_date, base_date)
+                    sim_players.append(
+                        SimPlayer(
+                            name=entry.name,
+                            nba_team=nba_team,
+                            primary_pos=primary,
+                            eligible_positions=eligible,
+                            fppg=round(fppg, 2),
+                            is_ir=False,
+                            is_out=False,
+                            available_from=eff_ret,
+                        )
+                    )
+                    if eff_ret > base_date:
+                        timeline_events.append(
+                            f"{eff_ret.isoformat()}: {entry.name} ({primary}) returns from {injury.status if injury else 'Out'}"
+                        )
+                else:
+                    sim_players.append(
+                        SimPlayer(
+                            name=entry.name,
+                            nba_team=nba_team,
+                            primary_pos=primary,
+                            eligible_positions=eligible,
+                            fppg=round(fppg, 2),
+                            is_ir=False,
+                            is_out=True,
+                        )
+                    )
+            else:
+                sim_players.append(
+                    SimPlayer(
+                        name=entry.name,
+                        nba_team=nba_team,
+                        primary_pos=primary,
+                        eligible_positions=eligible,
+                        fppg=round(fppg, 2),
+                        is_ir=False,
+                        is_out=False,
+                    )
+                )
+        else:
+            # Steady-state mode (Day 1 through end)
+            if is_ir and not include_ir:
+                continue
+            if fppg <= 0:
+                continue
+            sim_players.append(
+                SimPlayer(
+                    name=entry.name,
+                    nba_team=nba_team,
+                    primary_pos=primary,
+                    eligible_positions=eligible,
+                    fppg=round(fppg, 2),
+                    is_ir=is_ir,
+                    is_out=(not include_ir and is_hard_out),
+                    available_from=base_date if is_ir else None,
+                )
             )
+
+    # Identify chronological IR activation dates inside the simulation window
+    ir_activations = sorted(
+        [p for p in sim_players if p.is_ir and p.available_from is not None],
+        key=lambda p: p.available_from or base_date,
+    )
+
+    # Apply explicit --drop players: if IR activations exist in return-date mode, drop on the first
+    # activation date so the player still contributes up until the IR star returns.
+    if explicit_drop_set:
+        drop_date = (
+            ir_activations[0].available_from
+            if (use_return_dates and ir_activations and ir_activations[0].available_from is not None)
+            else base_date
         )
+        updated_players: list[SimPlayer] = []
+        for p in sim_players:
+            if normalize_player_name(p.name) in explicit_drop_set:
+                updated_players.append(
+                    SimPlayer(
+                        name=p.name,
+                        nba_team=p.nba_team,
+                        primary_pos=p.primary_pos,
+                        eligible_positions=p.eligible_positions,
+                        fppg=p.fppg,
+                        is_ir=p.is_ir,
+                        is_out=p.is_out,
+                        available_from=p.available_from,
+                        dropped_on=drop_date,
+                    )
+                )
+                date_note = f" on {drop_date.isoformat()}" if drop_date > base_date else ""
+                dropped_notes.append(f"{p.name} (manual{date_note})")
+                if drop_date > base_date:
+                    timeline_events.append(f"{drop_date.isoformat()}: drop {p.name} ({p.primary_pos}, manual) for IR activation")
+            else:
+                updated_players.append(p)
+        sim_players = updated_players
 
-    # Enforce roster size cap (e.g. 15 players when activating IR players) by auto-dropping
-    # the player with the lowest leave-one-out marginal weekly value.
+    # Enforce roster cap chronologically on each IR activation date (or Day 1 in steady-state)
     if max_roster_size is not None and max_roster_size > 0:
-        while len(sim_players) > max_roster_size:
-            curr_cap, _, _, _ = simulate_schedule(sim_players, daily_playing_teams, limits)
-            # Prefer dropping non-IR players if available (since the user asked to activate IR)
-            droppable = [p for p in sim_players if not p.is_ir] or list(sim_players)
-            lowest_player: SimPlayer | None = None
-            lowest_marginal = float("inf")
-            for cand in droppable:
-                without_c = [other for other in sim_players if other.name != cand.name]
-                cap_without, _, _, _ = simulate_schedule(without_c, daily_playing_teams, limits)
-                marg = (curr_cap - cap_without) / weeks
-                if marg < lowest_marginal or (marg == lowest_marginal and lowest_player is not None and cand.fppg < lowest_player.fppg):
-                    lowest_marginal = marg
-                    lowest_player = cand
-            if lowest_player is None:
-                break
-            sim_players = [p for p in sim_players if p.name != lowest_player.name]
-            dropped_notes.append(f"{lowest_player.name} ({lowest_player.primary_pos}, auto-dropped at {lowest_marginal:.1f} marg FP/wk)")
+        check_dates = sorted({p.available_from for p in ir_activations if p.available_from is not None} | {base_date})
+        for event_date in check_dates:
+            while sum(1 for p in sim_players if p.is_rostered_non_ir_on(event_date)) > max_roster_size:
+                rem_offset = max(0, (event_date - base_date).days)
+                rem_schedule = daily_playing_teams[rem_offset:]
+                if not rem_schedule:
+                    break
+                rem_weeks = max(len(rem_schedule) / 7.0, 1e-6)
+                curr_cap, _, _, _ = simulate_schedule(sim_players, rem_schedule, limits, start_date=event_date)
 
-    total_cap, total_stranded, per_player_raw, empty_days = simulate_schedule(sim_players, daily_playing_teams, limits)
+                droppable = [p for p in sim_players if p.is_rostered_non_ir_on(event_date) and not p.is_ir]
+                if not droppable:
+                    droppable = [p for p in sim_players if p.is_rostered_non_ir_on(event_date)]
 
-    # Leave-one-out marginal weekly value for each simulated player
+                lowest_player: SimPlayer | None = None
+                lowest_marginal = float("inf")
+                for cand in droppable:
+                    test_players = [
+                        (
+                            SimPlayer(
+                                name=p.name,
+                                nba_team=p.nba_team,
+                                primary_pos=p.primary_pos,
+                                eligible_positions=p.eligible_positions,
+                                fppg=p.fppg,
+                                is_ir=p.is_ir,
+                                is_out=p.is_out,
+                                available_from=p.available_from,
+                                dropped_on=event_date,
+                            )
+                            if p.name == cand.name
+                            else p
+                        )
+                        for p in sim_players
+                    ]
+                    cap_without, _, _, _ = simulate_schedule(test_players, rem_schedule, limits, start_date=event_date)
+                    marg = (curr_cap - cap_without) / rem_weeks
+                    if marg < lowest_marginal or (marg == lowest_marginal and lowest_player is not None and cand.fppg < lowest_player.fppg):
+                        lowest_marginal = marg
+                        lowest_player = cand
+
+                if lowest_player is None:
+                    break
+
+                sim_players = [
+                    (
+                        SimPlayer(
+                            name=p.name,
+                            nba_team=p.nba_team,
+                            primary_pos=p.primary_pos,
+                            eligible_positions=p.eligible_positions,
+                            fppg=p.fppg,
+                            is_ir=p.is_ir,
+                            is_out=p.is_out,
+                            available_from=p.available_from,
+                            dropped_on=event_date,
+                        )
+                        if p.name == lowest_player.name
+                        else p
+                    )
+                    for p in sim_players
+                ]
+                date_note = f" on {event_date.isoformat()}" if event_date > base_date else ""
+                dropped_notes.append(
+                    f"{lowest_player.name} ({lowest_player.primary_pos}, auto-dropped{date_note} at {lowest_marginal:.1f} marg FP/wk)"
+                )
+                timeline_events.append(
+                    f"{event_date.isoformat()}: auto-drop {lowest_player.name} "
+                    f"({lowest_player.primary_pos}, {lowest_marginal:.1f} marg FP/wk remaining) to fit {max_roster_size}-man cap"
+                )
+
+    timeline_events.sort()
+
+    # Remove players dropped on Day 1 from active display list
+    active_sim_players = [p for p in sim_players if p.dropped_on is None or p.dropped_on > base_date]
+
+    total_cap, total_stranded, per_player_raw, empty_days = simulate_schedule(
+        active_sim_players, daily_playing_teams, limits, start_date=base_date
+    )
+
+    # Leave-one-out marginal weekly value across the full simulated window
     player_utils: list[PlayerUtilization] = []
-    for p in sim_players:
-        without_p = [other for other in sim_players if other.name != p.name]
-        cap_without, _, _, _ = simulate_schedule(without_p, daily_playing_teams, limits)
+    for p in active_sim_players:
+        without_p = [other for other in active_sim_players if other.name != p.name]
+        cap_without, _, _, _ = simulate_schedule(without_p, daily_playing_teams, limits, start_date=base_date)
         marginal_wk = round((total_cap - cap_without) / weeks, 1)
 
         m = per_player_raw[p.name]
@@ -371,15 +601,17 @@ def analyze_roster_balance(
 
     player_utils.sort(key=lambda u: (u.primary_pos, -u.marginal_fp_week))
 
-    # Position summaries
+    # Position summaries (current_count reflects end-of-window roster composition after IR activations/drops)
     pos_order = [pos_key for pos_key in ("G", "F", "C") if pos_key in limits or pos_key in targets]
     for pos_key in sorted(set(limits) | set(targets)):
         if pos_key not in pos_order:
             pos_order.append(pos_key)
 
+    end_rostered_names = {p.name for p in active_sim_players if p.is_rostered_non_ir_on(end_date)}
     pos_summaries: list[PositionBalanceSummary] = []
     for pos in pos_order:
         group = [u for u in player_utils if u.primary_pos == pos]
+        end_count = sum(1 for u in group if u.name in end_rostered_names)
         sched = sum(u.scheduled_games for u in group)
         starts = sum(u.started_games for u in group)
         benched = sum(u.benched_games for u in group)
@@ -389,7 +621,7 @@ def analyze_roster_balance(
         pos_summaries.append(
             PositionBalanceSummary(
                 position=pos,
-                current_count=len(group),
+                current_count=end_count,
                 target_count=targets.get(pos, limits.get(pos, 0)),
                 active_limit=limits.get(pos, 0),
                 scheduled_games=sched,
@@ -416,8 +648,9 @@ def analyze_roster_balance(
 
     scenarios: list[RebalanceScenario] = []
     for from_pos in surplus_positions:
-        # Lowest marginal weekly value healthy player at surplus position
-        pos_candidates = [u for u in player_utils if u.primary_pos == from_pos and u.scheduled_games > 0]
+        pos_candidates = [u for u in player_utils if u.primary_pos == from_pos and u.scheduled_games > 0 and u.name in end_rostered_names]
+        if not pos_candidates:
+            pos_candidates = [u for u in player_utils if u.primary_pos == from_pos and u.scheduled_games > 0]
         if not pos_candidates:
             continue
         weakest = min(pos_candidates, key=lambda u: (u.marginal_fp_week, u.raw_fppg))
@@ -426,7 +659,7 @@ def analyze_roster_balance(
             if to_pos == from_pos:
                 continue
             eq_gain = _median_swap_gain_fp_week(
-                base_players=sim_players,
+                base_players=active_sim_players,
                 remove_name=weakest.name,
                 new_pos=to_pos,
                 new_fppg=weakest.raw_fppg,
@@ -434,9 +667,10 @@ def analyze_roster_balance(
                 active_limits=limits,
                 baseline_captured_fpts=total_cap,
                 candidate_teams=all_sched_teams,
+                start_date=base_date,
             )
             breakeven = _solve_breakeven_fppg(
-                base_players=sim_players,
+                base_players=active_sim_players,
                 remove_name=weakest.name,
                 new_pos=to_pos,
                 candidate_out_fppg=weakest.raw_fppg,
@@ -444,6 +678,7 @@ def analyze_roster_balance(
                 active_limits=limits,
                 baseline_captured_fpts=total_cap,
                 candidate_teams=all_sched_teams,
+                start_date=base_date,
             )
             tax = round(weakest.raw_fppg - breakeven, 2)
 
@@ -464,15 +699,17 @@ def analyze_roster_balance(
                     best_w = pos_waivers[0]
                     waiver_name = best_w.name
                     waiver_fppg = best_w.recent_fppg if fppg_source == "recent" else best_w.season_fppg
-                    without_weakest = [p for p in sim_players if p.name != weakest.name]
+                    removed_obj = next((p for p in active_sim_players if p.name == weakest.name), None)
+                    without_weakest = [p for p in active_sim_players if p.name != weakest.name]
                     w_sim = SimPlayer(
                         name=best_w.name,
                         nba_team=best_w.nba_team,
                         primary_pos=to_pos,
                         eligible_positions=best_w.positions or (to_pos,),
                         fppg=waiver_fppg,
+                        dropped_on=removed_obj.dropped_on if removed_obj else None,
                     )
-                    w_cap, _, _, _ = simulate_schedule(without_weakest + [w_sim], daily_playing_teams, limits)
+                    w_cap, _, _, _ = simulate_schedule(without_weakest + [w_sim], daily_playing_teams, limits, start_date=base_date)
                     waiver_gain = round((w_cap - total_cap) / weeks, 1)
 
             scenarios.append(
@@ -497,11 +734,13 @@ def analyze_roster_balance(
         team_name=roster.team_name,
         days_simulated=days_count,
         included_ir=include_ir,
-        dropped_players=dropped_notes,
         total_captured_fp_week=round(total_cap / weeks, 1),
         total_stranded_fp_week=round(total_stranded / weeks, 1),
         total_benched_games=sum(s.benched_games for s in pos_summaries),
         total_empty_slot_days=sum(s.empty_slot_days for s in pos_summaries),
+        use_return_dates=use_return_dates,
+        timeline_events=timeline_events,
+        dropped_players=dropped_notes,
         positions=pos_summaries,
         players=player_utils,
         scenarios=scenarios,
@@ -509,16 +748,29 @@ def analyze_roster_balance(
 
 
 def format_balance_report(result: BalanceAnalysisResult) -> str:
-    """Format a readable roster balance, bench-overflow, and counterfactual rebalance report."""
-    ir_note = " (incl. IR)" if result.included_ir else " (active/bench only)"
+    """Format a readable roster balance, injury timeline, bench-overflow, and rebalance report."""
+    if result.use_return_dates:
+        mode_note = " (return-date-aware timeline)"
+    elif result.included_ir:
+        mode_note = " (steady-state all healthy)"
+    else:
+        mode_note = " (active/bench only)"
+
     lines = [
         f"Roster Balance & Positional Overflow Analysis: {result.team_name}",
-        f"Simulated next {result.days_simulated} days ({result.days_simulated / 7.0:.1f} wks){ir_note}",
+        f"Simulated next {result.days_simulated} days ({result.days_simulated / 7.0:.1f} wks){mode_note}",
     ]
-    if result.dropped_players:
+    if result.timeline_events:
+        lines.append("")
+        lines.append("INJURY & ROSTER TIMELINE:")
+        for ev in result.timeline_events:
+            lines.append(f"  - {ev}")
+    elif result.dropped_players:
         lines.append(f"Dropped to fit roster cap: {', '.join(result.dropped_players)}")
+
     lines.extend(
         [
+            "",
             f"Team Output: {result.total_captured_fp_week:.1f} FP/wk captured | "
             f"{result.total_stranded_fp_week:.1f} FP/wk left on bench ({result.total_benched_games} stranded games) | "
             f"{result.total_empty_slot_days} empty active slot-days",
