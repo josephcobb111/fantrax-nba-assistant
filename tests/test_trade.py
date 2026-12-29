@@ -1,0 +1,218 @@
+"""Tests for fantasy basketball trade assessor, uneven replacement logic, and counter-offers."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+import pytest
+
+from fantrax_nba_assistant.cli import main
+from fantrax_nba_assistant.models import InjuryReport, PlayerStats, RosterEntry, RosterStatus, TeamRoster
+from fantrax_nba_assistant.trade import evaluate_trade, format_trade_report, resolve_player_name
+
+
+def _sample_stats() -> dict[str, PlayerStats]:
+    return {
+        "james harden": PlayerStats(
+            "James Harden",
+            "CLE",
+            14,
+            season_games_played=31,
+            season_fppg=39.78,
+            recent_fppg=42.80,
+            mean_fpm=1.172,
+            p10_fpts=22.8,
+            p90_fpts=57.9,
+            cv_fpts_pct=35.7,
+        ),
+        "dylan harper": PlayerStats(
+            "Dylan Harper",
+            "SAS",
+            14,
+            season_games_played=27,
+            season_fppg=33.68,
+            recent_fppg=32.57,
+            mean_fpm=1.124,
+            p10_fpts=19.3,
+            p90_fpts=47.7,
+            cv_fpts_pct=41.0,
+        ),
+        "pascal siakam": PlayerStats(
+            "Pascal Siakam",
+            "IND",
+            14,
+            season_games_played=30,
+            season_fppg=36.16,
+            recent_fppg=32.86,
+            mean_fpm=1.149,
+            p10_fpts=21.1,
+            p90_fpts=50.7,
+            cv_fpts_pct=34.8,
+        ),
+        "tyler herro": PlayerStats(
+            "Tyler Herro",
+            "MIL",
+            14,
+            season_games_played=27,
+            season_fppg=34.11,
+            recent_fppg=34.10,
+            mean_fpm=1.036,
+            p10_fpts=12.8,
+            p90_fpts=55.8,
+            cv_fpts_pct=58.4,
+        ),
+        "amen thompson": PlayerStats(
+            "Amen Thompson",
+            "HOU",
+            14,
+            season_games_played=30,
+            season_fppg=39.50,
+            recent_fppg=41.00,
+            mean_fpm=1.25,
+            p10_fpts=24.0,
+            p90_fpts=56.0,
+            cv_fpts_pct=30.0,
+        ),
+        "shai gilgeous alexander": PlayerStats(
+            "Shai Gilgeous-Alexander",
+            "OKC",
+            14,
+            season_games_played=32,
+            season_fppg=54.00,
+            recent_fppg=55.00,
+            mean_fpm=1.55,
+            p10_fpts=38.0,
+            p90_fpts=70.0,
+            cv_fpts_pct=22.0,
+        ),
+    }
+
+
+def _sample_rosters() -> dict[str, TeamRoster]:
+    return {
+        "my_team": TeamRoster(
+            team_id="my_team",
+            team_name="itstheshoes",
+            period=70,
+            entries=[
+                RosterEntry("p1", "James Harden", "CLE", "G", ("G",), RosterStatus.ACTIVE),
+                RosterEntry("p2", "Dylan Harper", "SAS", "G", ("G",), RosterStatus.RESERVE),
+                RosterEntry("p3", "Bench Guard", "DET", "G", ("G",), RosterStatus.RESERVE, fantrax_fppg=25.0),
+                RosterEntry("p4", "Bench Big", "CHI", "C", ("C",), RosterStatus.RESERVE, fantrax_fppg=21.0),
+            ],
+        ),
+        "david": TeamRoster(
+            team_id="david",
+            team_name="davidn13",
+            period=70,
+            entries=[
+                RosterEntry("p5", "Pascal Siakam", "IND", "F", ("F",), RosterStatus.ACTIVE),
+                RosterEntry("p6", "Tyler Herro", "MIL", "G", ("G",), RosterStatus.ACTIVE),
+                RosterEntry("p7", "Amen Thompson", "HOU", "F", ("F",), RosterStatus.ACTIVE),
+                RosterEntry("p8", "Shai Gilgeous-Alexander", "OKC", "G", ("G",), RosterStatus.ACTIVE),
+            ],
+        ),
+    }
+
+
+def test_evaluate_2_for_2_trade_declines_and_suggests_counters():
+    stats = _sample_stats()
+    rosters = _sample_rosters()
+    injuries = {"pascal siakam": InjuryReport("Pascal Siakam", "IND", "Day-To-Day", "Personal reasons")}
+
+    assessment = evaluate_trade(
+        give_queries=["Harden", "Harper"],
+        get_queries=["Siakam", "Herro"],
+        stats_by_name=stats,
+        injuries_by_name=injuries,
+        rosters=rosters,
+        my_team_id="my_team",
+        pos_limits={"G": 4, "F": 4, "C": 2},
+        include_counters=True,
+    )
+
+    assert assessment.verdict == "DECLINE"
+    assert assessment.season_delta == -3.19
+    assert assessment.recent_delta == -8.41
+    assert assessment.best_player_name == "James Harden"
+    assert assessment.best_player_side == "GIVE"
+    assert assessment.partner_team_name == "davidn13"
+    assert assessment.pos_before["G"] == 3
+    assert assessment.pos_after["G"] == 2
+    assert assessment.pos_after["F"] == 1
+    assert any("Volatility risk on Tyler Herro" in r for r in assessment.reasons)
+    assert any("Injury watch on incoming Pascal Siakam" in r for r in assessment.reasons)
+
+    # Should suggest swapping Herro for Amen Thompson or a 2-for-1 for SGA
+    assert len(assessment.counters) >= 1
+    counter_get_sets = {frozenset(c.get_names) for c in assessment.counters}
+    assert frozenset({"Pascal Siakam", "Amen Thompson"}) in counter_get_sets
+
+    report = format_trade_report(assessment)
+    assert "Trade Assessment with davidn13: DECLINE" in report
+    assert "SUGGESTED COUNTERS (davidn13):" in report
+
+
+def test_evaluate_2_for_1_consolidation_uses_replacement_fppg():
+    stats = _sample_stats()
+    rosters = _sample_rosters()
+
+    assessment = evaluate_trade(
+        give_queries=["James Harden", "Dylan Harper"],
+        get_queries=["Shai Gilgeous-Alexander"],
+        stats_by_name=stats,
+        injuries_by_name={},
+        rosters=rosters,
+        my_team_id="my_team",
+        replacement_fppg=25.0,
+    )
+
+    # Raw season: 54.0 - 73.46 = -19.46; adjusted with +25.0 open slot = +5.54 -> STRONG ACCEPT
+    assert assessment.adjusted_season_delta == 5.54
+    assert assessment.best_player_side == "GET"
+    assert assessment.verdict == "STRONG ACCEPT"
+
+
+def test_resolve_player_name_missing_raises():
+    with pytest.raises(ValueError, match="Could not find player"):
+        resolve_player_name("Totally Fake Player", _sample_stats())
+
+
+def test_cli_trade_check(tmp_path: Path, capsys):
+    env_file = tmp_path / ".env"
+    env_file.write_text("FANTRAX_LEAGUE_ID=lg123\nFANTRAX_TEAM_ID=my_team\nFANTRAX_API_KEY=k1\n", encoding="utf-8")
+
+    mock_fantrax = MagicMock()
+    mock_fantrax.uses_web_api = False
+    mock_fantrax.get_league_info.return_value = {"rosterInfo": {"positionConstraints": {"G": {"maxActive": 4}}}}
+    mock_fantrax.get_team_rosters.return_value = _sample_rosters()
+
+    mock_nba = MagicMock()
+    mock_nba.get_recent_player_stats.return_value = _sample_stats()
+
+    mock_inj = MagicMock()
+    mock_inj.get_nba_injuries.return_value = {}
+
+    with (
+        patch("fantrax_nba_assistant.cli.FantraxClient", return_value=mock_fantrax),
+        patch("fantrax_nba_assistant.cli.NBAStatsClient", return_value=mock_nba),
+        patch("fantrax_nba_assistant.cli.InjuryClient", return_value=mock_inj),
+    ):
+        rc = main(
+            [
+                "--env",
+                str(env_file),
+                "trade-check",
+                "--give",
+                "Harden,Harper",
+                "--get",
+                "Siakam,Herro",
+                "--counters",
+            ]
+        )
+
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "Trade Assessment with davidn13: DECLINE" in out
+    assert "Amen Thompson" in out

@@ -56,6 +56,7 @@ fantrax-nba doctor                            # Check Fantrax access and list te
 fantrax-nba validate-scoring                  # Dual-validate manual game-log FP/G vs Fantrax FP/G
 fantrax-nba volatility --roster-only          # Floor/ceiling/volatility summary for your roster
 fantrax-nba volatility --output summary.csv   # Export league-wide NBA volatility table to CSV
+fantrax-nba trade-check --give "Harden,Harper" --get "Siakam,Herro" --counters  # Evaluate a trade + counters
 fantrax-nba lineup-check --dry-run            # Preview weekly lineup scan in terminal
 fantrax-nba lineup-check --always-notify      # Weekly heartbeat (texts even when all clear)
 fantrax-nba injury-check                      # Alert on new NBA injury status changes (and once if cookie expires)

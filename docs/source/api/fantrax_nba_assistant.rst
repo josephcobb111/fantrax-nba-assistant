@@ -22,3 +22,4 @@ Submodules
    fantrax_nba_assistant.normalize
    fantrax_nba_assistant.notifier
    fantrax_nba_assistant.state
+   fantrax_nba_assistant.trade

@@ -14,6 +14,7 @@ from fantrax_nba_assistant.nba_stats import NBAStatsClient, build_volatility_sum
 from fantrax_nba_assistant.normalize import normalize_player_name
 from fantrax_nba_assistant.notifier import NotificationError, build_notifier
 from fantrax_nba_assistant.state import AuthAlertState, InjuryStateStore, format_injury_alert
+from fantrax_nba_assistant.trade import evaluate_trade, format_trade_report
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -84,6 +85,25 @@ def build_parser() -> argparse.ArgumentParser:
     p_vol.add_argument("--top", type=int, default=25, help="Number of top players to print (default: 25)")
     p_vol.add_argument("--roster-only", action="store_true", help="Filter summary to players on your Fantrax roster")
     p_vol.add_argument("--output", type=Path, default=None, help="Optional CSV output path")
+
+    # trade-check
+    p_trade = subparsers.add_parser(
+        "trade-check",
+        help="Evaluate a proposed trade using your league's exact scoring, volatility, injuries, and roster fit",
+    )
+    p_trade.add_argument("--give", required=True, help="Comma-separated players you give up (e.g. 'Harden,Harper')")
+    p_trade.add_argument("--get", required=True, help="Comma-separated players you receive (e.g. 'Siakam,Herro')")
+    p_trade.add_argument(
+        "--counters",
+        action="store_true",
+        help="Suggest fairer 2-for-2 or 2-for-1 counter-offers from the trade partner's roster",
+    )
+    p_trade.add_argument(
+        "--replacement-fppg",
+        type=float,
+        default=None,
+        help="Override waiver/bench replacement FP/G for uneven (e.g. 2-for-1) trades",
+    )
 
     # run-all
     p_all = subparsers.add_parser(
@@ -350,6 +370,62 @@ def cmd_volatility(
     return 0
 
 
+def cmd_trade_check(
+    cfg: AppConfig,
+    fantrax: FantraxClient,
+    nba_stats: NBAStatsClient,
+    injuries_client: InjuryClient,
+    *,
+    give: str,
+    get: str,
+    include_counters: bool = False,
+    replacement_fppg: float | None = None,
+) -> int:
+    """Evaluate a proposed fantasy basketball trade and optionally suggest counter-offers."""
+    give_list = [p.strip() for p in give.split(",") if p.strip()]
+    get_list = [p.strip() for p in get.split(",") if p.strip()]
+
+    season = cfg.analysis.resolved_season()
+    stats_by_name = nba_stats.get_recent_player_stats(
+        season=season,
+        last_n_games=cfg.analysis.lookback_games,
+        scoring=cfg.scoring,
+    )
+    injuries = injuries_client.get_nba_injuries()
+
+    rosters = None
+    my_team_id = cfg.team_id
+    pos_limits: dict[str, int] = {}
+
+    if cfg.league_id and cfg.league_id != "your_league_id_here":
+        league_info = fantrax.get_league_info(cfg.league_id) if not fantrax.uses_web_api else None
+        if isinstance(league_info, dict):
+            constraints = (league_info.get("rosterInfo") or {}).get("positionConstraints") or {}
+            for pos_name, rule in constraints.items():
+                if isinstance(rule, dict) and rule.get("maxActive") is not None:
+                    pos_limits[str(pos_name).upper()] = int(rule["maxActive"])
+        rosters = fantrax.get_team_rosters(cfg.league_id, league_info=league_info)
+        if not my_team_id and cfg.team_name and rosters:
+            needle = cfg.team_name.strip().lower()
+            matches = [r.team_id for r in rosters.values() if needle in r.team_name.lower()]
+            if len(matches) == 1:
+                my_team_id = matches[0]
+
+    assessment = evaluate_trade(
+        give_queries=give_list,
+        get_queries=get_list,
+        stats_by_name=stats_by_name,
+        injuries_by_name=injuries,
+        rosters=rosters,
+        my_team_id=my_team_id,
+        pos_limits=pos_limits,
+        replacement_fppg=replacement_fppg,
+        include_counters=include_counters,
+    )
+    print(format_trade_report(assessment))
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     """CLI entry point for the `fantrax-nba` command."""
     parser = build_parser()
@@ -390,6 +466,18 @@ def main(argv: list[str] | None = None) -> int:
                 top=args.top,
                 roster_only=args.roster_only,
                 output=args.output,
+            )
+
+        if args.command == "trade-check":
+            return cmd_trade_check(
+                cfg,
+                fantrax,
+                nba_stats,
+                injuries_client,
+                give=args.give,
+                get=args.get,
+                include_counters=args.counters,
+                replacement_fppg=args.replacement_fppg,
             )
 
         if args.command == "lineup-check":
