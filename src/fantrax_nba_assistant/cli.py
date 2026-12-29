@@ -258,10 +258,12 @@ def cmd_lineup_check(
         _auth_state_for(cfg).clear()
 
     season = cfg.analysis.resolved_season()
+    roster_players = [(e.name, e.nba_team) for r in daily_rosters for e in r.entries]
     stats_by_name = nba_stats.get_recent_player_stats(
         season=season,
         last_n_games=cfg.analysis.lookback_games,
         scoring=cfg.scoring,
+        roster_players=roster_players,
     )
     injuries = injuries_client.get_nba_injuries()
 

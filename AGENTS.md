@@ -82,7 +82,7 @@ Preserve these invariants when editing client or analysis modules:
    - Fantrax rolls scoring periods late at night (around 11 PM ET), so the current Fantrax period can already be tomorrow while `date.today()` is still today.
    - Always query ESPN daily schedules using each `TeamRoster.period_date` via `get_playing_teams_for_dates(...)` rather than assuming `date.today() + i`.
 3. **NBA & ESPN Endpoints (and Known Dead Ends):**
-   - `nba_api` `LeagueGameLog` fetches the whole season in one request and includes `OREB` plus stats needed for mutually exclusive `2DO`/`3D`/`4D` bonuses (`TF`, `FF`, `EJ` are not in NBA game logs and remain small expected residuals).
+   - `nba_api` `LeagueGameLog` fetches the whole season in one request and includes `OREB` plus stats needed for mutually exclusive `2DO`/`3D`/`4D` bonuses (`TF`, `FF`, `EJ` are not in NBA game logs and remain small expected residuals). Note that `stats.nba.com` blocks cloud/GitHub Actions IPs; `NBAStatsClient.get_recent_player_stats(..., roster_players=...)` automatically falls back to ESPN athlete game logs (`/athletes/{id}/gamelog` + `/stats` for `OREB` ratio) on `RequestException`, and `NBA_STATS_SOURCE=espn` selects ESPN directly in CI workflows.
    - ESPN scoreboard (`site.api.espn.com/apis/site/v2/sports/basketball/nba/scoreboard?dates=YYYYMMDD`) does **not** accept date-range strings (`YYYYMMDD-YYYYMMDD` returns 0 events); query single days concurrently via `ThreadPoolExecutor`.
    - `cdn.nba.com/static/json/staticData/scheduleLeagueV2.json` returns HTTP 403—do not switch back to it.
    - `fxpa/req` method `getLeagueRulesSummary` returns `ERROR_INVALID_REQUEST`—do not use it.

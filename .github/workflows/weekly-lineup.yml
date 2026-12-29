@@ -55,6 +55,7 @@ jobs:
           FANTRAX_TEAM_ID: ${{ secrets.FANTRAX_TEAM_ID }}
           FANTRAX_TEAM_NAME: ${{ secrets.FANTRAX_TEAM_NAME }}
           FANTRAX_COOKIE: ${{ secrets.FANTRAX_COOKIE }}
+          NBA_STATS_SOURCE: espn
           NOTIFY_CHANNEL: email
           SMTP_HOST: ${{ secrets.SMTP_HOST }}
           SMTP_PORT: ${{ secrets.SMTP_PORT }}

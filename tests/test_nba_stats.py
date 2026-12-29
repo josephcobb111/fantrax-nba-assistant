@@ -174,3 +174,108 @@ def test_score_game_logs_milestone_bonuses_and_volatility():
     assert jokic.season_games_played == 2
     assert jokic.season_fppg == 64.1
     assert jokic.recent_fppg == 68.75
+
+
+def test_espn_gamelog_parsing_and_auto_fallback_on_nba_timeout():
+    import requests
+
+    from fantrax_nba_assistant.config import DEFAULT_SCORING
+    from fantrax_nba_assistant.nba_stats import extract_espn_season_oreb_profile, parse_espn_athlete_gamelog
+
+    stats_payload = {
+        "categories": [
+            {
+                "name": "averages",
+                "labels": ["GP", "MIN", "OR", "REB", "PTS"],
+                "statistics": [
+                    {"season": {"displayName": "2026-27"}, "stats": ["30", "32.0", "2.0", "10.0", "20.0"]},
+                ],
+            }
+        ]
+    }
+    oreb_avg, oreb_ratio = extract_espn_season_oreb_profile(stats_payload, season="2026-27")
+    assert oreb_avg == 2.0
+    assert oreb_ratio == 0.2
+
+    gamelog_payload = {
+        "labels": ["MIN", "FG", "FG%", "3PT", "3P%", "FT", "FT%", "REB", "AST", "BLK", "STL", "PF", "TO", "PTS"],
+        "events": {
+            "ev1": {"gameDate": "2026-12-26T00:00:00.000+00:00", "team": {"abbreviation": "DEN"}},
+            "ev2": {"gameDate": "2026-12-28T00:00:00.000+00:00", "team": {"abbreviation": "DEN"}},
+        },
+        "seasonTypes": [
+            {
+                "displayName": "2026-27 Regular Season",
+                "categories": [
+                    {
+                        "events": [
+                            {
+                                "eventId": "ev1",
+                                "stats": ["35", "8-14", "57.1", "1-3", "33.3", "3-4", "75.0", "10", "8", "1", "1", "2", "2", "20"],
+                            },
+                            {
+                                "eventId": "ev2",
+                                "stats": ["--", "--", "--", "--", "--", "--", "--", "--", "--", "--", "--", "--", "--", "--"],
+                            },
+                        ]
+                    }
+                ],
+            },
+            {
+                "displayName": "2026-27 Preseason",
+                "categories": [
+                    {
+                        "events": [
+                            {
+                                "eventId": "pre1",
+                                "stats": ["20", "4-8", "50.0", "0-1", "0.0", "2-2", "100.0", "5", "2", "0", "0", "1", "1", "10"],
+                            },
+                        ]
+                    }
+                ],
+            },
+        ],
+    }
+
+    rows = parse_espn_athlete_gamelog(
+        gamelog_payload,
+        player_name="Nikola Jokić",
+        team_abbrev="DEN",
+        season="2026-27",
+        oreb_avg=oreb_avg,
+        oreb_ratio=oreb_ratio,
+    )
+    # Only the 1 played regular-season game should remain (DNP & preseason filtered out)
+    assert len(rows) == 1
+    assert rows[0]["GAME_DATE"] == "2026-12-26"
+    assert rows[0]["OREB"] == 2.0  # 10 REB * 0.2 ratio
+
+    # Test automatic fallback when stats.nba.com times out
+    session = MagicMock()
+    session.headers = {}
+
+    def _fake_get(url, **kwargs):
+        resp = MagicMock(ok=True)
+        if url.endswith("/teams"):
+            resp.json.return_value = {"sports": [{"leagues": [{"teams": [{"team": {"id": "7", "abbreviation": "DEN"}}]}]}]}
+        elif "/teams/7/roster" in url:
+            resp.json.return_value = {"athletes": [{"id": "3112335", "fullName": "Nikola Jokic"}]}
+        elif "/athletes/3112335/gamelog" in url:
+            resp.json.return_value = gamelog_payload
+        elif "/athletes/3112335/stats" in url:
+            resp.json.return_value = stats_payload
+        return resp
+
+    session.get.side_effect = _fake_get
+    client = NBAStatsClient(session=session, stats_source="auto")
+    client.get_season_game_logs = MagicMock(side_effect=requests.ReadTimeout("stats.nba.com timed out"))  # type: ignore[method-assign]
+
+    result = client.get_recent_player_stats(
+        season="2026-27",
+        last_n_games=14,
+        scoring=DEFAULT_SCORING,
+        roster_players=[("Nikola Jokic", "DEN")],
+    )
+    assert "nikola jokic" in result
+    assert result["nikola jokic"].season_games_played == 1
+    assert result["nikola jokic"].recent_fppg > 50.0

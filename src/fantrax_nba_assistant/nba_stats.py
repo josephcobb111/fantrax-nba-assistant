@@ -1,7 +1,9 @@
-"""NBA game-log stats, custom points/volatility scoring (via nba_api), and ESPN schedules."""
+"""NBA game-log stats, custom points/volatility scoring (nba_api + ESPN fallback), and ESPN schedules."""
 
 from __future__ import annotations
 
+import os
+import sys
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, timedelta
@@ -15,6 +17,167 @@ from fantrax_nba_assistant.models import PlayerStats
 from fantrax_nba_assistant.normalize import normalize_player_name, normalize_team_abbrev
 
 ESPN_SCOREBOARD_URL = "https://site.api.espn.com/apis/site/v2/sports/basketball/nba/scoreboard"
+ESPN_TEAMS_URL = "https://site.api.espn.com/apis/site/v2/sports/basketball/nba/teams"
+ESPN_TEAM_ROSTER_URL = "https://site.api.espn.com/apis/site/v2/sports/basketball/nba/teams/{team_id}/roster"
+ESPN_ATHLETE_GAMELOG_URL = "https://site.web.api.espn.com/apis/common/v3/sports/basketball/nba/athletes/{athlete_id}/gamelog"
+ESPN_ATHLETE_STATS_URL = "https://site.web.api.espn.com/apis/common/v3/sports/basketball/nba/athletes/{athlete_id}/stats"
+
+
+def _to_float(value: Any) -> float:
+    if value is None:
+        return 0.0
+    text = str(value).strip()
+    if not text or text in {"--", "-", "N/A", "DNP"}:
+        return 0.0
+    try:
+        return float(text)
+    except ValueError:
+        return 0.0
+
+
+def _parse_minutes(value: Any) -> float:
+    text = str(value or "").strip()
+    if not text or text in {"--", "-", "DNP"}:
+        return 0.0
+    if ":" in text:
+        parts = text.split(":", 1)
+        return _to_float(parts[0]) + (_to_float(parts[1]) / 60.0)
+    return _to_float(text)
+
+
+def _parse_made_attempted(value: Any) -> tuple[float, float]:
+    text = str(value or "").strip()
+    if "-" not in text or text in {"--", "-"}:
+        return 0.0, 0.0
+    left, right = text.split("-", 1)
+    return _to_float(left), _to_float(right)
+
+
+def extract_espn_season_oreb_profile(stats_payload: dict[str, Any], season: str = "") -> tuple[float, float]:
+    """Return (season_oreb_avg, oreb_to_reb_ratio) from an ESPN athlete /stats payload."""
+    categories = stats_payload.get("categories") or []
+    target_cat: dict[str, Any] | None = None
+    for cat in categories:
+        if str(cat.get("name") or "").lower() == "averages":
+            target_cat = cat
+            break
+    if target_cat is None:
+        return 0.0, 0.0
+
+    labels = [str(lbl).upper() for lbl in (target_cat.get("labels") or [])]
+    if "OR" not in labels:
+        return 0.0, 0.0
+    or_idx = labels.index("OR")
+    reb_idx = labels.index("REB") if "REB" in labels else -1
+
+    rows = target_cat.get("statistics") or []
+    chosen: dict[str, Any] | None = None
+    if season:
+        for row in rows:
+            s_meta = row.get("season") or {}
+            if str(s_meta.get("displayName") or "").strip() == season.strip():
+                chosen = row
+                break
+    if chosen is None and rows:
+        chosen = rows[-1]
+    if not chosen:
+        return 0.0, 0.0
+
+    vals = chosen.get("stats") or []
+    oreb_avg = _to_float(vals[or_idx]) if or_idx < len(vals) else 0.0
+    reb_avg = _to_float(vals[reb_idx]) if 0 <= reb_idx < len(vals) else 0.0
+    ratio = (oreb_avg / reb_avg) if reb_avg > 0 else 0.0
+    return oreb_avg, ratio
+
+
+def parse_espn_athlete_gamelog(
+    payload: dict[str, Any],
+    *,
+    player_name: str,
+    team_abbrev: str,
+    season: str = "",
+    oreb_avg: float = 0.0,
+    oreb_ratio: float = 0.0,
+) -> list[dict[str, Any]]:
+    """Convert an ESPN athlete /gamelog payload into LeagueGameLog-compatible game rows."""
+    labels = [str(lbl).upper() for lbl in (payload.get("labels") or [])]
+    if not labels:
+        return []
+
+    idx_map = {lbl: i for i, lbl in enumerate(labels)}
+    events_meta = payload.get("events") or {}
+    season_types = payload.get("seasonTypes") or []
+
+    # Select regular season entries (prefer matching season string, e.g. "2026-27")
+    reg_types = [st for st in season_types if "regular season" in str(st.get("displayName") or "").lower()]
+    if season and reg_types:
+        matched = [st for st in reg_types if season in str(st.get("displayName") or "")]
+        if matched:
+            reg_types = matched
+    if not reg_types and season_types:
+        reg_types = [season_types[0]]
+
+    canonical_team = normalize_team_abbrev(team_abbrev)
+    rows: list[dict[str, Any]] = []
+    seen_event_ids: set[str] = set()
+
+    def _cell(stat_row: list[Any], key: str) -> Any:
+        pos = idx_map.get(key)
+        if pos is None or pos >= len(stat_row):
+            return None
+        return stat_row[pos]
+
+    for st in reg_types:
+        for cat in st.get("categories") or []:
+            for ev in cat.get("events") or []:
+                ev_id = str(ev.get("eventId") or "")
+                if ev_id and ev_id in seen_event_ids:
+                    continue
+                if ev_id:
+                    seen_event_ids.add(ev_id)
+
+                stat_row = ev.get("stats") or []
+                minutes = _parse_minutes(_cell(stat_row, "MIN"))
+                if minutes <= 0:
+                    continue
+
+                fgm, fga = _parse_made_attempted(_cell(stat_row, "FG"))
+                fg3m, _ = _parse_made_attempted(_cell(stat_row, "3PT"))
+                ftm, fta = _parse_made_attempted(_cell(stat_row, "FT"))
+                reb = _to_float(_cell(stat_row, "REB"))
+                est_oreb = round(reb * oreb_ratio, 2) if oreb_ratio > 0 else round(oreb_avg, 2)
+
+                meta = events_meta.get(ev_id) if isinstance(events_meta, dict) else None
+                game_date = ""
+                row_team = canonical_team
+                if isinstance(meta, dict):
+                    game_date = str(meta.get("gameDate") or "")[:10]
+                    meta_team = (meta.get("team") or {}).get("abbreviation")
+                    if meta_team and not row_team:
+                        row_team = normalize_team_abbrev(meta_team)
+
+                rows.append(
+                    {
+                        "PLAYER_NAME": player_name,
+                        "TEAM_ABBREVIATION": row_team,
+                        "GAME_DATE": game_date,
+                        "MIN": minutes,
+                        "PTS": _to_float(_cell(stat_row, "PTS")),
+                        "REB": reb,
+                        "OREB": est_oreb,
+                        "AST": _to_float(_cell(stat_row, "AST")),
+                        "STL": _to_float(_cell(stat_row, "STL")),
+                        "BLK": _to_float(_cell(stat_row, "BLK")),
+                        "TOV": _to_float(_cell(stat_row, "TO")),
+                        "FG3M": fg3m,
+                        "FGM": fgm,
+                        "FGA": fga,
+                        "FTM": ftm,
+                        "FTA": fta,
+                    }
+                )
+
+    return rows
 
 
 def score_game_logs(logs: pd.DataFrame, scoring: dict[str, float]) -> pd.DataFrame:
@@ -168,10 +331,17 @@ def summarize_player_game_logs(
 class NBAStatsClient:
     """Fetches NBA game logs (with exact custom points & volatility) and upcoming schedules."""
 
-    def __init__(self, timeout: int = 30, session: requests.Session | None = None) -> None:
+    def __init__(
+        self,
+        timeout: int = 30,
+        session: requests.Session | None = None,
+        stats_source: str | None = None,
+    ) -> None:
         self.timeout = timeout
         self.session = session or requests.Session()
         self.session.headers.setdefault("User-Agent", "fantrax-nba-assistant/0.1")
+        resolved_source = stats_source if stats_source is not None else os.getenv("NBA_STATS_SOURCE", "auto")
+        self.stats_source = (resolved_source or "auto").strip().lower()
 
     def get_season_game_logs(self, season: str) -> pd.DataFrame:
         """Fetch all regular-season NBA player game logs in one NBA.com call."""
@@ -185,15 +355,133 @@ class NBAStatsClient:
         )
         return endpoint.get_data_frames()[0]
 
+    def _get_espn_team_id_map(self) -> dict[str, str]:
+        resp = self.session.get(ESPN_TEAMS_URL, timeout=self.timeout)
+        resp.raise_for_status()
+        payload = resp.json()
+        team_map: dict[str, str] = {}
+        for sport in payload.get("sports") or []:
+            for league in sport.get("leagues") or []:
+                for wrapper in league.get("teams") or []:
+                    team = wrapper.get("team") or {}
+                    abbrev = normalize_team_abbrev(team.get("abbreviation"))
+                    tid = str(team.get("id") or "").strip()
+                    if abbrev and tid:
+                        team_map[abbrev] = tid
+        return team_map
+
+    def _fetch_espn_team_roster(self, team_id: str) -> dict[str, str]:
+        resp = self.session.get(ESPN_TEAM_ROSTER_URL.format(team_id=team_id), timeout=self.timeout)
+        resp.raise_for_status()
+        roster_map: dict[str, str] = {}
+        for athlete in resp.json().get("athletes") or []:
+            full_name = str(athlete.get("fullName") or athlete.get("displayName") or "").strip()
+            aid = str(athlete.get("id") or "").strip()
+            if full_name and aid:
+                roster_map[normalize_player_name(full_name)] = aid
+        return roster_map
+
+    def _fetch_espn_athlete_rows(
+        self,
+        athlete_id: str,
+        player_name: str,
+        team_abbrev: str,
+        season: str,
+    ) -> list[dict[str, Any]]:
+        gl_resp = self.session.get(ESPN_ATHLETE_GAMELOG_URL.format(athlete_id=athlete_id), timeout=self.timeout)
+        gl_resp.raise_for_status()
+        gl_payload = gl_resp.json()
+
+        oreb_avg = 0.0
+        oreb_ratio = 0.0
+        try:
+            st_resp = self.session.get(ESPN_ATHLETE_STATS_URL.format(athlete_id=athlete_id), timeout=self.timeout)
+            if st_resp.ok:
+                oreb_avg, oreb_ratio = extract_espn_season_oreb_profile(st_resp.json(), season=season)
+        except requests.RequestException:
+            pass
+
+        return parse_espn_athlete_gamelog(
+            gl_payload,
+            player_name=player_name,
+            team_abbrev=team_abbrev,
+            season=season,
+            oreb_avg=oreb_avg,
+            oreb_ratio=oreb_ratio,
+        )
+
+    def get_espn_player_game_logs(
+        self,
+        roster_players: list[tuple[str, str]],
+        season: str = "",
+    ) -> pd.DataFrame:
+        """Fetch regular-season game logs via ESPN for a target list of (player_name, nba_team) pairs."""
+        if not roster_players:
+            return pd.DataFrame()
+
+        # Deduplicate requested players by normalized name
+        unique_players: dict[str, tuple[str, str]] = {}
+        for name, team in roster_players:
+            key = normalize_player_name(name)
+            if key and key not in unique_players:
+                unique_players[key] = (name, normalize_team_abbrev(team))
+
+        team_id_map = self._get_espn_team_id_map()
+        needed_tids = sorted({team_id_map[team] for _, team in unique_players.values() if team in team_id_map})
+
+        athlete_ids: dict[str, str] = {}
+        if needed_tids:
+            with ThreadPoolExecutor(max_workers=min(8, len(needed_tids))) as pool:
+                for roster_map in pool.map(self._fetch_espn_team_roster, needed_tids):
+                    athlete_ids.update(roster_map)
+
+        # Fallback: if any player was traded/missing a team abbrev, scan remaining NBA teams
+        missing_keys = [k for k in unique_players if k not in athlete_ids]
+        if missing_keys:
+            remaining_tids = [tid for tid in team_id_map.values() if tid not in set(needed_tids)]
+            if remaining_tids:
+                with ThreadPoolExecutor(max_workers=min(8, len(remaining_tids))) as pool:
+                    for roster_map in pool.map(self._fetch_espn_team_roster, remaining_tids):
+                        athlete_ids.update(roster_map)
+
+        tasks = [(athlete_ids[key], name, team) for key, (name, team) in unique_players.items() if key in athlete_ids]
+        if not tasks:
+            return pd.DataFrame()
+
+        all_rows: list[dict[str, Any]] = []
+        with ThreadPoolExecutor(max_workers=min(8, len(tasks))) as pool:
+            futures = [pool.submit(self._fetch_espn_athlete_rows, aid, name, team, season) for aid, name, team in tasks]
+            for fut in futures:
+                try:
+                    all_rows.extend(fut.result())
+                except requests.RequestException:
+                    continue
+
+        return pd.DataFrame(all_rows)
+
     def get_recent_player_stats(
         self,
         season: str,
         last_n_games: int = 14,
         scoring: dict[str, float] | None = None,
+        roster_players: list[tuple[str, str]] | None = None,
     ) -> dict[str, PlayerStats]:
-        """Fetch per-game NBA stats + exact game-log fantasy scoring (including OREB & 2DO/3D/4D)."""
+        """Fetch per-game NBA stats + exact game-log fantasy scoring (nba_api with ESPN fallback)."""
         if scoring is not None:
-            logs = self.get_season_game_logs(season=season)
+            if self.stats_source == "espn" and roster_players:
+                logs = self.get_espn_player_game_logs(roster_players=roster_players, season=season)
+            else:
+                try:
+                    logs = self.get_season_game_logs(season=season)
+                except requests.RequestException as exc:
+                    if roster_players and self.stats_source != "nba_api":
+                        print(
+                            f"Warning: stats.nba.com request failed ({exc}); falling back to ESPN athlete game logs.",
+                            file=sys.stderr,
+                        )
+                        logs = self.get_espn_player_game_logs(roster_players=roster_players, season=season)
+                    else:
+                        raise
             scored = score_game_logs(logs, scoring)
             return summarize_player_game_logs(scored, lookback_games=last_n_games)
 
