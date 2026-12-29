@@ -120,7 +120,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_bal.add_argument(
         "--include-ir",
         action="store_true",
-        help="Include IR players as healthy to preview roster logjam once they return",
+        help="Include IR players as healthy (auto-drops lowest-marginal player to enforce league roster cap)",
+    )
+    p_bal.add_argument(
+        "--drop",
+        default="",
+        help="Comma-separated players to drop in the simulation (e.g. 'Vucevic' or 'Fears')",
     )
     p_bal.add_argument(
         "--fppg-source",
@@ -476,20 +481,26 @@ def cmd_balance_check(
     *,
     days: int | None = None,
     include_ir: bool = False,
+    drop: str = "",
     fppg_source: str | None = None,
 ) -> int:
     """Simulate multi-week roster utilization, bench overflow, and positional rebalance impact."""
     league_id = _require_league_id(cfg)
     sim_days = days if days is not None else cfg.analysis.balance_window_days
     source = fppg_source or cfg.analysis.fppg_source
+    drop_list = [p.strip() for p in drop.split(",") if p.strip()]
 
     league_info = fantrax.get_league_info(league_id) if not fantrax.uses_web_api else None
     players_by_id = fantrax.get_nba_players() if not fantrax.uses_web_api else None
 
     active_limits: dict[str, int] = {}
+    max_roster_size: int | None = None
     player_positions_by_name: dict[str, tuple[str, ...]] = {}
     if isinstance(league_info, dict):
-        constraints = (league_info.get("rosterInfo") or {}).get("positionConstraints") or {}
+        roster_info = league_info.get("rosterInfo") or {}
+        if roster_info.get("maxTotalPlayers") is not None:
+            max_roster_size = int(roster_info["maxTotalPlayers"])
+        constraints = roster_info.get("positionConstraints") or {}
         for pos_name, rule in constraints.items():
             if isinstance(rule, dict) and rule.get("maxActive") is not None:
                 active_limits[str(pos_name).upper()] = int(rule["maxActive"])
@@ -502,6 +513,8 @@ def cmd_balance_check(
                     player_positions_by_name[key] = parse_positions(league_p.get("eligiblePos"))
                 elif p_meta.positions:
                     player_positions_by_name[key] = p_meta.positions
+    if max_roster_size is None:
+        max_roster_size = sum(cfg.analysis.target_roster.values())
 
     all_rosters = fantrax.get_team_rosters(
         league_id,
@@ -533,6 +546,8 @@ def cmd_balance_check(
         daily_playing_teams=daily_teams,
         active_limits=active_limits or None,
         target_roster=cfg.analysis.target_roster,
+        max_roster_size=max_roster_size if include_ir else None,
+        drop_queries=drop_list,
         fppg_source=source,
         include_ir=include_ir,
         all_rosters=all_rosters,
@@ -604,6 +619,7 @@ def main(argv: list[str] | None = None) -> int:
                 injuries_client,
                 days=args.days,
                 include_ir=args.include_ir,
+                drop=args.drop,
                 fppg_source=args.fppg_source,
             )
 

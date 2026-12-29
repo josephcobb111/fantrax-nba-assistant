@@ -8,7 +8,7 @@ from statistics import median
 from fantrax_nba_assistant.analyzer import can_fill_slot
 from fantrax_nba_assistant.models import InjuryReport, PlayerStats, RosterStatus, TeamRoster
 from fantrax_nba_assistant.normalize import normalize_player_name
-from fantrax_nba_assistant.trade import TradePlayerProfile, find_best_waiver_pickups
+from fantrax_nba_assistant.trade import TradePlayerProfile, find_best_waiver_pickups, resolve_player_name
 
 
 @dataclass(frozen=True)
@@ -88,6 +88,7 @@ class BalanceAnalysisResult:
     total_stranded_fp_week: float
     total_benched_games: int
     total_empty_slot_days: int
+    dropped_players: list[str] = field(default_factory=list)
     positions: list[PositionBalanceSummary] = field(default_factory=list)
     players: list[PlayerUtilization] = field(default_factory=list)
     scenarios: list[RebalanceScenario] = field(default_factory=list)
@@ -249,6 +250,8 @@ def analyze_roster_balance(
     *,
     active_limits: dict[str, int] | None = None,
     target_roster: dict[str, int] | None = None,
+    max_roster_size: int | None = None,
+    drop_queries: list[str] | None = None,
     fppg_source: str = "recent",
     include_ir: bool = False,
     all_rosters: dict[str, TeamRoster] | None = None,
@@ -261,6 +264,12 @@ def analyze_roster_balance(
     weeks = max(days_count / 7.0, 1e-6)
     out_statuses = {"OUT", "O", "SUSPENDED", "INJ", "IR"}
 
+    explicit_drop_keys: set[str] = set()
+    dropped_notes: list[str] = []
+    for query in drop_queries or []:
+        resolved_key = resolve_player_name(query, stats_by_name, {roster.team_id: roster})
+        explicit_drop_keys.add(resolved_key)
+
     sim_players: list[SimPlayer] = []
     for entry in roster.entries:
         is_ir = entry.roster_status == RosterStatus.INJURED_RESERVE
@@ -268,6 +277,9 @@ def analyze_roster_balance(
             continue
 
         key = normalize_player_name(entry.name)
+        if key in explicit_drop_keys:
+            dropped_notes.append(f"{entry.name} (manual)")
+            continue
         stats = stats_by_name.get(key)
         injury = injuries_by_name.get(key)
         is_out = not include_ir and injury is not None and injury.status.strip().upper() in out_statuses
@@ -301,6 +313,27 @@ def analyze_roster_balance(
                 is_out=is_out,
             )
         )
+
+    # Enforce roster size cap (e.g. 15 players when activating IR players) by auto-dropping
+    # the player with the lowest leave-one-out marginal weekly value.
+    if max_roster_size is not None and max_roster_size > 0:
+        while len(sim_players) > max_roster_size:
+            curr_cap, _, _, _ = simulate_schedule(sim_players, daily_playing_teams, limits)
+            # Prefer dropping non-IR players if available (since the user asked to activate IR)
+            droppable = [p for p in sim_players if not p.is_ir] or list(sim_players)
+            lowest_player: SimPlayer | None = None
+            lowest_marginal = float("inf")
+            for cand in droppable:
+                without_c = [other for other in sim_players if other.name != cand.name]
+                cap_without, _, _, _ = simulate_schedule(without_c, daily_playing_teams, limits)
+                marg = (curr_cap - cap_without) / weeks
+                if marg < lowest_marginal or (marg == lowest_marginal and lowest_player is not None and cand.fppg < lowest_player.fppg):
+                    lowest_marginal = marg
+                    lowest_player = cand
+            if lowest_player is None:
+                break
+            sim_players = [p for p in sim_players if p.name != lowest_player.name]
+            dropped_notes.append(f"{lowest_player.name} ({lowest_player.primary_pos}, auto-dropped at {lowest_marginal:.1f} marg FP/wk)")
 
     total_cap, total_stranded, per_player_raw, empty_days = simulate_schedule(sim_players, daily_playing_teams, limits)
 
@@ -464,6 +497,7 @@ def analyze_roster_balance(
         team_name=roster.team_name,
         days_simulated=days_count,
         included_ir=include_ir,
+        dropped_players=dropped_notes,
         total_captured_fp_week=round(total_cap / weeks, 1),
         total_stranded_fp_week=round(total_stranded / weeks, 1),
         total_benched_games=sum(s.benched_games for s in pos_summaries),
@@ -480,15 +514,21 @@ def format_balance_report(result: BalanceAnalysisResult) -> str:
     lines = [
         f"Roster Balance & Positional Overflow Analysis: {result.team_name}",
         f"Simulated next {result.days_simulated} days ({result.days_simulated / 7.0:.1f} wks){ir_note}",
-        f"Team Output: {result.total_captured_fp_week:.1f} FP/wk captured | "
-        f"{result.total_stranded_fp_week:.1f} FP/wk left on bench ({result.total_benched_games} stranded games) | "
-        f"{result.total_empty_slot_days} empty active slot-days",
-        "",
-        "BY POSITION:",
-        f"{'Pos':<4} {'Roster':<9} {'Active':<7} {'Sched':>5} {'Start':>5} {'Bench':>5} "
-        f"{'Util%':>6} {'Cap/wk':>8} {'Left/wk':>8} {'Empty':>6}",
-        "-" * 74,
     ]
+    if result.dropped_players:
+        lines.append(f"Dropped to fit roster cap: {', '.join(result.dropped_players)}")
+    lines.extend(
+        [
+            f"Team Output: {result.total_captured_fp_week:.1f} FP/wk captured | "
+            f"{result.total_stranded_fp_week:.1f} FP/wk left on bench ({result.total_benched_games} stranded games) | "
+            f"{result.total_empty_slot_days} empty active slot-days",
+            "",
+            "BY POSITION:",
+            f"{'Pos':<4} {'Roster':<9} {'Active':<7} {'Sched':>5} {'Start':>5} {'Bench':>5} "
+            f"{'Util%':>6} {'Cap/wk':>8} {'Left/wk':>8} {'Empty':>6}",
+            "-" * 74,
+        ]
+    )
     for s in result.positions:
         roster_str = f"{s.current_count}/{s.target_count}"
         lines.append(

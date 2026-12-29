@@ -114,3 +114,44 @@ def test_cli_balance_check(tmp_path: Path, capsys):
     out = capsys.readouterr().out
     assert "Guard Heavy" in out
     assert "COUNTERFACTUAL REBALANCE IMPACT" in out
+
+
+def test_balance_include_ir_enforces_roster_cap_and_manual_drop():
+    all_teams = {"T1", "T2", "T3", "T4", "T5", "T6", "T8"}
+    daily_schedule = [all_teams for _ in range(7)]
+
+    roster = _imbalanced_roster()
+    # Add an IR star Guard (60 FP/G) -> total 7 players, cap = 6 -> must auto-drop Guard Five (0 marginal FP/wk)
+    roster.entries.append(RosterEntry("g_ir", "IR Star Guard", "T8", "G", ("G",), RosterStatus.INJURED_RESERVE))
+    stats = _imbalanced_stats()
+    stats["ir star guard"] = PlayerStats("IR Star Guard", "T8", 14, recent_fppg=60.0, season_fppg=60.0)
+
+    res_auto = analyze_roster_balance(
+        roster=roster,
+        stats_by_name=stats,
+        injuries_by_name={},
+        daily_playing_teams=daily_schedule,
+        active_limits={"G": 2, "F": 2},
+        target_roster={"G": 3, "F": 3},
+        max_roster_size=6,
+        include_ir=True,
+    )
+    assert len(res_auto.players) == 6
+    assert any("Guard Five" in d and "auto-dropped" in d for d in res_auto.dropped_players)
+    assert any(u.name == "IR Star Guard" for u in res_auto.players)
+
+    # Explicit manual drop of Forward One -> keeps all 6 Guards, drops Forward One
+    res_manual = analyze_roster_balance(
+        roster=roster,
+        stats_by_name=stats,
+        injuries_by_name={},
+        daily_playing_teams=daily_schedule,
+        active_limits={"G": 2, "F": 2},
+        target_roster={"G": 3, "F": 3},
+        max_roster_size=6,
+        drop_queries=["Forward One"],
+        include_ir=True,
+    )
+    assert len(res_manual.players) == 6
+    assert any("Forward One (manual)" in d for d in res_manual.dropped_players)
+    assert all(u.name != "Forward One" for u in res_manual.players)

@@ -58,7 +58,8 @@ fantrax-nba volatility --roster-only          # Floor/ceiling/volatility summary
 fantrax-nba volatility --output summary.csv   # Export league-wide NBA volatility table to CSV
 fantrax-nba trade-check --give "Harden,Harper" --get "Siakam,Herro" --counters  # Evaluate a trade + counters
 fantrax-nba balance-check                     # Simulate 28d positional overflow, marginal value & rebalance tax
-fantrax-nba balance-check --include-ir        # Preview roster logjam once IR players return
+fantrax-nba balance-check --include-ir        # Preview logjam once IR returns (auto-drops lowest-marginal player)
+fantrax-nba balance-check --include-ir --drop "Vucevic"  # Test activating IR with a specific drop
 fantrax-nba lineup-check --dry-run            # Preview weekly lineup scan in terminal
 fantrax-nba lineup-check --always-notify      # Weekly heartbeat (texts even when all clear)
 fantrax-nba injury-check                      # Alert on new NBA injury status changes (and once if cookie expires)
