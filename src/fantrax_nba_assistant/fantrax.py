@@ -17,7 +17,7 @@ class FantraxAPIError(RuntimeError):
 
 
 class FantraxAuthError(FantraxAPIError):
-    """Raised when a league is private and requires logged-in session cookies."""
+    """Raised when Fantrax requires an API key or logged-in session cookies."""
 
 
 class FantraxClient:
@@ -25,10 +25,12 @@ class FantraxClient:
 
     def __init__(
         self,
+        api_key: str = "",
         cookie: str = "",
         timeout: int = 20,
         session: requests.Session | None = None,
     ) -> None:
+        self.api_key = api_key.strip()
         self.timeout = timeout
         self.session = session or requests.Session()
         self.session.headers.setdefault("Accept", "application/json")
@@ -38,15 +40,22 @@ class FantraxClient:
 
     def _get(self, endpoint: str, params: dict[str, Any]) -> Any:
         url = f"{FANTRAX_BASE_URL}/{endpoint}"
+        request_params = dict(params)
+        if self.api_key:
+            request_params["apiKey"] = self.api_key
+
         try:
-            resp = self.session.get(url, params=params, timeout=self.timeout)
+            if self.api_key:
+                resp = self.session.post(url, json=request_params, timeout=self.timeout)
+            else:
+                resp = self.session.get(url, params=request_params, timeout=self.timeout)
         except requests.RequestException as exc:
             raise FantraxAPIError(f"Network error calling Fantrax {endpoint}: {exc}") from exc
 
         if resp.status_code in {401, 403}:
             raise FantraxAuthError(
                 f"Fantrax denied access (HTTP {resp.status_code}). "
-                "This league appears to be private; set FANTRAX_COOKIE or make the league public."
+                "Check FANTRAX_API_KEY (from https://www.fantrax.com/developer) or FANTRAX_COOKIE."
             )
 
         if not resp.ok:
@@ -58,15 +67,19 @@ class FantraxClient:
             text_preview = resp.text[:200].lower()
             if "login" in text_preview or "sign in" in text_preview:
                 raise FantraxAuthError(
-                    "Fantrax returned a login page instead of JSON. " "This league is likely private; set FANTRAX_COOKIE or make it public."
+                    "Fantrax returned a login page instead of JSON. This league is likely private; set FANTRAX_COOKIE or make it public."
                 ) from exc
             raise FantraxAPIError(f"Fantrax {endpoint} returned non-JSON response: {resp.text[:200]}") from exc
 
         if isinstance(payload, dict):
-            error_msg = payload.get("error") or payload.get("pageError", {}).get("title") or payload.get("message")
-            if error_msg:
-                lower_err = str(error_msg).lower()
-                if any(tok in lower_err for tok in ("not logged in", "notloggedin", "private", "unauthorized", "permission")):
+            raw_error = payload.get("error") or payload.get("pageError") or payload.get("message")
+            if raw_error:
+                if isinstance(raw_error, dict):
+                    error_msg = str(raw_error.get("message") or raw_error.get("title") or raw_error)
+                else:
+                    error_msg = str(raw_error)
+                lower_err = error_msg.lower()
+                if any(tok in lower_err for tok in ("api key", "not logged in", "notloggedin", "private", "unauthorized", "permission")):
                     raise FantraxAuthError(f"Fantrax authentication required: {error_msg}")
                 raise FantraxAPIError(f"Fantrax API error: {error_msg}")
 

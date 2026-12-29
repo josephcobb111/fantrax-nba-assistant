@@ -101,15 +101,24 @@ def cmd_doctor(cfg: AppConfig, fantrax: FantraxClient) -> int:
     try:
         rosters = fantrax.get_team_rosters(league_id=league_id)
     except FantraxAuthError as exc:
-        print(f"\n[PRIVATE LEAGUE] {exc}")
+        print(f"\n[AUTH REQUIRED] {exc}")
         print("\nNext steps:")
-        print("  Option A (easiest): Ask your commissioner to make the league public-viewable")
-        print("    (Fantrax -> Commissioner -> League Setup -> Misc -> Publicly Viewable).")
-        print("  Option B: Copy your browser's Cookie header from a logged-in fantrax.com tab")
-        print("    into FANTRAX_COOKIE in your .env file.")
+        if "api key" in str(exc).lower():
+            print("  1. Request a free API key at https://www.fantrax.com/developer")
+            print("  2. Add FANTRAX_API_KEY=<your_key> to your .env file and re-run `fantrax-nba doctor`.")
+        else:
+            print("  Option A (easiest): Ask your commissioner to make the league public-viewable")
+            print("    (Fantrax -> Commissioner -> League Setup -> Misc -> Publicly Viewable).")
+            print("  Option B: Copy your browser's Cookie header from a logged-in fantrax.com tab")
+            print("    into FANTRAX_COOKIE in your .env file.")
         return 1
 
-    access_mode = "authenticated (cookie)" if cfg.fantrax_cookie else "public (no login needed!)"
+    access_parts = []
+    if cfg.api_key:
+        access_parts.append("API key")
+    if cfg.fantrax_cookie:
+        access_parts.append("session cookie")
+    access_mode = " + ".join(access_parts) if access_parts else "public (no login needed!)"
     print(f"Success! League is accessible via {access_mode}.\n")
     print(f"Found {len(rosters)} teams:")
     for team in rosters.values():
@@ -212,7 +221,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"Sent test notification via {cfg.notifications.channel}.")
             return 0
 
-        fantrax = FantraxClient(cookie=cfg.fantrax_cookie)
+        fantrax = FantraxClient(api_key=cfg.api_key, cookie=cfg.fantrax_cookie)
         if args.command == "doctor":
             return cmd_doctor(cfg, fantrax)
 

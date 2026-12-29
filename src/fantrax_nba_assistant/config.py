@@ -66,6 +66,7 @@ class AppConfig:
     """Top-level application configuration."""
 
     league_id: str
+    api_key: str = ""
     team_id: str = ""
     team_name: str = ""
     fantrax_cookie: str = ""
@@ -125,6 +126,7 @@ def load_config(
 
     return AppConfig(
         league_id=os.getenv("FANTRAX_LEAGUE_ID", "").strip(),
+        api_key=os.getenv("FANTRAX_API_KEY", "").strip(),
         team_id=os.getenv("FANTRAX_TEAM_ID", "").strip(),
         team_name=os.getenv("FANTRAX_TEAM_NAME", "").strip(),
         fantrax_cookie=os.getenv("FANTRAX_COOKIE", "").strip(),

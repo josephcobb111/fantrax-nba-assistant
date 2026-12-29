@@ -32,17 +32,18 @@ cp .env.example .env
 cp config.example.yaml config.yaml
 ```
 
-1. Open `.env` and set `FANTRAX_LEAGUE_ID` (from your Fantrax URL: `https://www.fantrax.com/fantasy/league/<LEAGUE_ID>/home`).
-2. Run the diagnostic check to see whether your league is public or private and list all teams:
+1. Request a free Fantrax API key at https://www.fantrax.com/developer.
+2. Open `.env` and set `FANTRAX_LEAGUE_ID` (from your Fantrax URL: `https://www.fantrax.com/fantasy/league/<LEAGUE_ID>/home`) and `FANTRAX_API_KEY`.
+3. Run the diagnostic check to verify access and list all teams:
 
 ```bash
 fantrax-nba doctor
 ```
 
-* **If your league is public:** copy your `FANTRAX_TEAM_ID` (or `FANTRAX_TEAM_NAME`) from the output into `.env`.
-* **If your league is private:** either ask your commissioner to enable public viewing (`Commissioner -> League Setup -> Misc`), or copy the `Cookie` header from a logged-in Fantrax browser session into `FANTRAX_COOKIE` in `.env`.
+* Copy your `FANTRAX_TEAM_ID` (or `FANTRAX_TEAM_NAME`) from the output into `.env`.
+* If your league is private and requires session auth, you can also set `FANTRAX_COOKIE` in `.env` or ask your commissioner to enable public viewing (`Commissioner -> League Setup -> Misc`).
 
-3. Edit `config.yaml` to match your league's exact points scoring weights (`PTS`, `REB`, `AST`, `STL`, `BLK`, `TOV`, `FG3M`, etc.).
+4. Edit `config.yaml` to match your league's exact points scoring weights (`PTS`, `REB`, `AST`, `STL`, `BLK`, `TOV`, `FG3M`, etc.).
 
 ### Set up iMessage (easiest on Mac) or Twilio SMS
 

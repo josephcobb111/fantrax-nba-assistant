@@ -100,6 +100,39 @@ def test_private_league_raises_auth_error():
         client.get_team_rosters("private_league")
 
 
+def test_missing_api_key_warning_dict_raises_auth_error():
+    session = MagicMock()
+    session.headers = {}
+    session.get.return_value = _mock_response(
+        {
+            "error": {
+                "onScreen": False,
+                "code": "WARNING",
+                "message": "This API requires an API key. Request one at https://www.fantrax.com/developer",
+            }
+        }
+    )
+
+    client = FantraxClient(session=session)
+    with pytest.raises(FantraxAuthError, match="requires an API key"):
+        client.get_team_rosters("league123")
+
+
+def test_api_key_uses_post_json_payload():
+    session = MagicMock()
+    session.headers = {}
+    session.post.side_effect = [
+        _mock_response({"period": 10, "rosters": {"t1": {"teamName": "Squad", "rosterItems": []}}}),
+        _mock_response({}),
+    ]
+
+    client = FantraxClient(api_key="my_secret_key", session=session)
+    rosters = client.get_team_rosters("league123")
+    assert "t1" in rosters
+    first_call_kwargs = session.post.call_args_list[0].kwargs
+    assert first_call_kwargs["json"] == {"leagueId": "league123", "apiKey": "my_secret_key"}
+
+
 def test_find_team_roster_by_name():
     session = MagicMock()
     session.headers = {}
