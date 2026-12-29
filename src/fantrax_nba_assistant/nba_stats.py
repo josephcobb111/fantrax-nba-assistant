@@ -247,6 +247,15 @@ class NBAStatsClient:
         resp.raise_for_status()
         return set(self.extract_teams_from_scoreboard(resp.json()))
 
+    def get_playing_teams_for_dates(self, dates: list[date]) -> list[set[str]]:
+        """Return a list of sets of NBA team abbreviations playing on each exact date."""
+        if not dates:
+            return []
+        if len(dates) <= 2:
+            return [self._fetch_teams_for_day(day) for day in dates]
+        with ThreadPoolExecutor(max_workers=min(8, len(dates))) as pool:
+            return list(pool.map(self._fetch_teams_for_day, dates))
+
     def get_daily_playing_teams(
         self,
         start_date: date | None = None,
@@ -255,11 +264,7 @@ class NBAStatsClient:
         """Return a list of sets of NBA team abbreviations playing on each day."""
         start_date = start_date or date.today()
         day_list = [start_date + timedelta(days=offset) for offset in range(days)]
-        if days <= 2:
-            return [self._fetch_teams_for_day(day) for day in day_list]
-
-        with ThreadPoolExecutor(max_workers=min(8, days)) as pool:
-            return list(pool.map(self._fetch_teams_for_day, day_list))
+        return self.get_playing_teams_for_dates(day_list)
 
     def get_upcoming_game_counts(
         self,

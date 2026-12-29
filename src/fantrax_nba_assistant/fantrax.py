@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from datetime import datetime
+from datetime import date, datetime
 from typing import Any
 
 import requests
@@ -258,8 +258,9 @@ class FantraxClient:
             players_by_id = self.get_nba_players()
 
         resolved_period = _safe_int(payload.get("period") or payload.get("periodNumber")) or period
-        period_labels = _parse_fxea_period_labels(league_info) if league_info else {}
-        period_label = period_labels.get(resolved_period, "") if resolved_period is not None else ""
+        period_dates = _parse_fxea_period_dates(league_info) if league_info else {}
+        period_date = period_dates.get(resolved_period) if resolved_period is not None else None
+        period_label = f"{period_date.strftime('%a %b')} {period_date.day}" if period_date is not None else ""
         player_info_map = (league_info.get("playerInfo") or {}) if isinstance(league_info, dict) else {}
         pos_constraints = ((league_info.get("rosterInfo") or {}).get("positionConstraints") or {}) if isinstance(league_info, dict) else {}
 
@@ -322,6 +323,7 @@ class FantraxClient:
                 team_name=team_name,
                 period=resolved_period,
                 period_label=period_label,
+                period_date=period_date,
                 entries=entries,
                 empty_active_slots=tuple(empty_slots),
             )
@@ -453,8 +455,8 @@ class FantraxClient:
         if first_roster.period is None or days <= 1:
             return rosters
 
-        period_labels = _parse_fxea_period_labels(league_info)
-        max_known_period = max(period_labels.keys()) if period_labels else (first_roster.period + days - 1)
+        period_dates = _parse_fxea_period_dates(league_info)
+        max_known_period = max(period_dates.keys()) if period_dates else (first_roster.period + days - 1)
         for offset in range(1, days):
             next_period = first_roster.period + offset
             if next_period > max_known_period:
@@ -751,9 +753,9 @@ def parse_fxea_scoring_weights(league_info: dict[str, Any]) -> dict[str, float]:
     return weights
 
 
-def _parse_fxea_period_labels(league_info: dict[str, Any]) -> dict[int, str]:
-    """Map Fantrax rosterPeriod numbers to short date labels like 'Mon Dec 28'."""
-    labels: dict[int, str] = {}
+def _parse_fxea_period_dates(league_info: dict[str, Any]) -> dict[int, date]:
+    """Map Fantrax rosterPeriod numbers to exact calendar dates."""
+    dates: dict[int, date] = {}
     for item in league_info.get("rosterPeriods") or []:
         if not isinstance(item, dict):
             continue
@@ -762,8 +764,7 @@ def _parse_fxea_period_labels(league_info: dict[str, Any]) -> dict[int, str]:
         if num is None or len(start_str) < 10:
             continue
         try:
-            dt = datetime.strptime(start_str[:10], "%Y-%m-%d")
-            labels[num] = f"{dt.strftime('%a %b')} {dt.day}"
+            dates[num] = datetime.strptime(start_str[:10], "%Y-%m-%d").date()
         except ValueError:
             continue
-    return labels
+    return dates

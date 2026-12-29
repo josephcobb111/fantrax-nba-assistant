@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import date
 from enum import Enum
 
 
@@ -78,6 +79,7 @@ class TeamRoster:
     team_name: str
     period: int | None
     period_label: str = ""
+    period_date: date | None = None
     entries: list[RosterEntry] = field(default_factory=list)
     empty_active_slots: tuple[str, ...] = ()
 

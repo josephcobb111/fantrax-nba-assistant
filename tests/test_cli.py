@@ -139,3 +139,47 @@ def test_cli_auth_expiry_alerts_once_and_resets_on_recovery(tmp_path: Path):
         rc4 = main(["--config", str(cfg_file), "--env", str(env_file), "injury-check"])
         assert rc4 == 1
         assert mock_notifier.send.call_count == 2
+
+
+def test_cli_lineup_check_uses_exact_roster_period_dates(tmp_path: Path):
+    from datetime import date
+
+    env_file = tmp_path / ".env"
+    env_file.write_text("FANTRAX_LEAGUE_ID=lg123\nFANTRAX_TEAM_ID=team1\nNOTIFY_CHANNEL=console\n", encoding="utf-8")
+
+    # Simulate Fantrax rolling over early to tomorrow's period (Period 71 = Tue Dec 29) with has_game=None (fxea mode)
+    future_roster = TeamRoster(
+        team_id="team1",
+        team_name="Bucket Getters",
+        period=71,
+        period_label="Tue Dec 29",
+        period_date=date(2026, 12, 29),
+        entries=[
+            RosterEntry("p1", "Luka Doncic", "DAL", "PG", ("PG",), RosterStatus.ACTIVE),
+            RosterEntry("p2", "Jalen Brunson", "NYK", "BENCH", ("PG",), RosterStatus.RESERVE),
+        ],
+    )
+
+    mock_fantrax = MagicMock()
+    mock_fantrax.get_multi_day_rosters.return_value = [future_roster]
+
+    mock_nba = MagicMock()
+    mock_nba.get_recent_player_stats.return_value = {
+        "luka doncic": PlayerStats("Luka Doncic", "DAL", 14, recent_fppg=55.0),
+        "jalen brunson": PlayerStats("Jalen Brunson", "NYK", 14, recent_fppg=42.0),
+    }
+    mock_nba.get_playing_teams_for_dates.return_value = [{"DAL"}]  # Only DAL plays on Tue Dec 29
+
+    mock_injuries = MagicMock()
+    mock_injuries.get_nba_injuries.return_value = {}
+
+    with (
+        patch("fantrax_nba_assistant.cli.FantraxClient", return_value=mock_fantrax),
+        patch("fantrax_nba_assistant.cli.NBAStatsClient", return_value=mock_nba),
+        patch("fantrax_nba_assistant.cli.InjuryClient", return_value=mock_injuries),
+    ):
+        rc = main(["--env", str(env_file), "lineup-check", "--dry-run"])
+
+    assert rc == 0
+    mock_nba.get_playing_teams_for_dates.assert_called_once_with([date(2026, 12, 29)])
+    mock_nba.get_daily_playing_teams.assert_not_called()

@@ -265,11 +265,16 @@ def cmd_lineup_check(
     )
     injuries = injuries_client.get_nba_injuries()
 
-    # If Fantrax already gave per-day opponent info (`has_game`), skip extra ESPN schedule calls
+    # If Fantrax didn't include per-day opponent info (`has_game`), fetch ESPN schedules for each roster's EXACT date
     needs_schedule = any(e.has_game is None for r in daily_rosters for e in r.entries)
     playing_teams_by_day: list[set[str] | None] | None = None
     if needs_schedule:
-        playing_teams_by_day = [s for s in nba_stats.get_daily_playing_teams(days=len(daily_rosters))]
+        roster_dates = [r.period_date for r in daily_rosters]
+        if all(d is not None for d in roster_dates):
+            exact_dates = [d for d in roster_dates if d is not None]
+            playing_teams_by_day = [s for s in nba_stats.get_playing_teams_for_dates(exact_dates)]
+        else:
+            playing_teams_by_day = [s for s in nba_stats.get_daily_playing_teams(days=len(daily_rosters))]
 
     result = analyze_weekly_lineups(
         daily_rosters=daily_rosters,
