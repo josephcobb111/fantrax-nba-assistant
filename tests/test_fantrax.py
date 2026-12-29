@@ -29,6 +29,9 @@ def test_name_and_team_normalization():
     assert normalize_player_name("Jokic, Nikola") == "nikola jokic"
     assert normalize_player_name("P.J. Washington Jr.") == "pj washington"
     assert normalize_player_name("Jaren Jackson Jr.") == "jaren jackson"
+    assert normalize_player_name("Day'Ron Sharpe") == normalize_player_name("DayRon Sharpe")
+    assert normalize_player_name("Kel'el Ware") == normalize_player_name("Kelel Ware")
+    assert normalize_player_name("De'Aaron Fox") == normalize_player_name("DeAaron Fox")
     assert normalize_team_abbrev("GS") == "GSW"
     assert normalize_team_abbrev("PHO") == "PHX"
     assert normalize_team_abbrev("WSH") == "WAS"

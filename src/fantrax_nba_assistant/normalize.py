@@ -81,8 +81,9 @@ def normalize_player_name(raw_name: str) -> str:
     # Strip diacritics (e.g. Jokić -> Jokic, Dončić -> Doncic, Şengün -> Sengun)
     decomposed = unicodedata.normalize("NFKD", display)
     ascii_name = decomposed.encode("ascii", "ignore").decode("ascii")
-    # Collapse initials like "P.J." -> "PJ" before stripping punctuation
+    # Collapse initials like "P.J." -> "PJ" and strip apostrophes ("Day'Ron" -> "DayRon")
     ascii_name = re.sub(r"\b([A-Za-z])\.\s*([A-Za-z])\.", r"\1\2", ascii_name)
+    ascii_name = ascii_name.replace("'", "").replace("`", "")
     lowered = ascii_name.lower()
     lowered = _NON_ALNUM_SPACE_RE.sub(" ", lowered)
     lowered = " ".join(lowered.split())

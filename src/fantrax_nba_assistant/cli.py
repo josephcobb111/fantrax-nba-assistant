@@ -11,7 +11,7 @@ from fantrax_nba_assistant.config import AppConfig, load_config
 from fantrax_nba_assistant.fantrax import FantraxAPIError, FantraxAuthError, FantraxClient
 from fantrax_nba_assistant.injuries import InjuryClient
 from fantrax_nba_assistant.nba_stats import NBAStatsClient, build_volatility_summary, score_game_logs, summarize_player_game_logs
-from fantrax_nba_assistant.normalize import normalize_player_name
+from fantrax_nba_assistant.normalize import normalize_player_name, parse_positions
 from fantrax_nba_assistant.notifier import NotificationError, build_notifier
 from fantrax_nba_assistant.state import AuthAlertState, InjuryStateStore, format_injury_alert
 from fantrax_nba_assistant.trade import evaluate_trade, format_trade_report
@@ -396,15 +396,32 @@ def cmd_trade_check(
     rosters = None
     my_team_id = cfg.team_id
     pos_limits: dict[str, int] = {}
+    player_positions_by_name: dict[str, tuple[str, ...]] = {}
 
     if cfg.league_id and cfg.league_id != "your_league_id_here":
         league_info = fantrax.get_league_info(cfg.league_id) if not fantrax.uses_web_api else None
+        players_by_id = fantrax.get_nba_players() if not fantrax.uses_web_api else None
         if isinstance(league_info, dict):
             constraints = (league_info.get("rosterInfo") or {}).get("positionConstraints") or {}
             for pos_name, rule in constraints.items():
                 if isinstance(rule, dict) and rule.get("maxActive") is not None:
                     pos_limits[str(pos_name).upper()] = int(rule["maxActive"])
-        rosters = fantrax.get_team_rosters(cfg.league_id, league_info=league_info)
+
+            if players_by_id:
+                p_info = league_info.get("playerInfo") or {}
+                for pid, p_meta in players_by_id.items():
+                    key = normalize_player_name(p_meta.name)
+                    league_p = p_info.get(pid) if isinstance(p_info, dict) else None
+                    if isinstance(league_p, dict) and league_p.get("eligiblePos"):
+                        player_positions_by_name[key] = parse_positions(league_p.get("eligiblePos"))
+                    elif p_meta.positions:
+                        player_positions_by_name[key] = p_meta.positions
+
+        rosters = fantrax.get_team_rosters(
+            cfg.league_id,
+            players_by_id=players_by_id,
+            league_info=league_info,
+        )
         if not my_team_id and cfg.team_name and rosters:
             needle = cfg.team_name.strip().lower()
             matches = [r.team_id for r in rosters.values() if needle in r.team_name.lower()]
@@ -419,6 +436,7 @@ def cmd_trade_check(
         rosters=rosters,
         my_team_id=my_team_id,
         pos_limits=pos_limits,
+        player_positions_by_name=player_positions_by_name,
         replacement_fppg=replacement_fppg,
         include_counters=include_counters,
     )

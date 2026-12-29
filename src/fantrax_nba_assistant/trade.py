@@ -1,4 +1,4 @@
-"""Fantasy basketball trade assessor and counter-offer finder."""
+"""Fantasy basketball trade assessor, waiver pickup recommendations, and counter-offer finder."""
 
 from __future__ import annotations
 
@@ -63,6 +63,8 @@ class TradeAssessment:
     pos_after: dict[str, int] = field(default_factory=dict)
     pos_limits: dict[str, int] = field(default_factory=dict)
     partner_team_name: str = ""
+    waiver_pickups: list[TradePlayerProfile] = field(default_factory=list)
+    drop_candidates: list[TradePlayerProfile] = field(default_factory=list)
     counters: list[CounterOfferSuggestion] = field(default_factory=list)
 
 
@@ -71,7 +73,7 @@ def resolve_player_name(
     stats_by_name: dict[str, PlayerStats],
     rosters: dict[str, TeamRoster] | None = None,
 ) -> str:
-    """Match an exact or partial player name (e.g. 'Harden' -> 'james harden')."""
+    """Match an exact, token (first/last name), or substring player query."""
     needle = normalize_player_name(query)
     if not needle:
         raise ValueError("Player name cannot be empty.")
@@ -79,7 +81,6 @@ def resolve_player_name(
     if needle in stats_by_name:
         return needle
 
-    # Build a lookup of all known normalized names across stats and league rosters
     candidates: dict[str, str] = {k: v.player_name for k, v in stats_by_name.items()}
     for roster in (rosters or {}).values():
         for entry in roster.entries:
@@ -89,17 +90,31 @@ def resolve_player_name(
     if needle in candidates:
         return needle
 
-    # Prefer exact last-name matches before general substring matches
-    last_name_matches = [k for k in candidates if k.split() and k.split()[-1] == needle]
-    if len(last_name_matches) == 1:
-        return last_name_matches[0]
+    rostered_keys = {normalize_player_name(e.name) for r in (rosters or {}).values() for e in r.entries}
 
+    # 1. Exact last-name match
+    last_matches = [k for k in candidates if k.split() and k.split()[-1] == needle]
+    if len(last_matches) == 1:
+        return last_matches[0]
+    if len(last_matches) > 1:
+        rostered_last = [k for k in last_matches if k in rostered_keys]
+        if len(rostered_last) == 1:
+            return rostered_last[0]
+
+    # 2. Exact first-name / word token match (e.g. "OG" -> "og anunoby")
+    token_matches = [k for k in candidates if needle in k.split()]
+    if len(token_matches) == 1:
+        return token_matches[0]
+    if len(token_matches) > 1:
+        rostered_tok = [k for k in token_matches if k in rostered_keys]
+        if len(rostered_tok) == 1:
+            return rostered_tok[0]
+
+    # 3. General substring match
     sub_matches = [k for k in candidates if needle in k]
     if len(sub_matches) == 1:
         return sub_matches[0]
     if len(sub_matches) > 1:
-        # Prefer players actually rostered in the league if substring is ambiguous
-        rostered_keys = {normalize_player_name(e.name) for r in (rosters or {}).values() for e in r.entries}
         rostered_sub = [k for k in sub_matches if k in rostered_keys]
         if len(rostered_sub) == 1:
             return rostered_sub[0]
@@ -114,6 +129,7 @@ def build_player_profile(
     stats_by_name: dict[str, PlayerStats],
     injuries_by_name: dict[str, InjuryReport],
     roster_lookup: dict[str, tuple[RosterEntry, TeamRoster]],
+    player_positions_by_name: dict[str, tuple[str, ...]] | None = None,
 ) -> TradePlayerProfile:
     """Assemble a TradePlayerProfile from game-log stats, injuries, and Fantrax roster metadata."""
     stats = stats_by_name.get(name_key)
@@ -132,7 +148,7 @@ def build_player_profile(
 
     display_name = stats.player_name if stats else (entry.name if entry else name_key.title())
     nba_team = (stats.nba_team if stats else "") or (entry.nba_team if entry else "")
-    positions = entry.eligible_positions if (entry and entry.eligible_positions) else ()
+    positions = entry.eligible_positions if (entry and entry.eligible_positions) else ((player_positions_by_name or {}).get(name_key) or ())
 
     season_gp = (
         stats.season_games_played
@@ -165,12 +181,89 @@ def build_player_profile(
     )
 
 
+def find_best_waiver_pickups(
+    stats_by_name: dict[str, PlayerStats],
+    injuries_by_name: dict[str, InjuryReport],
+    roster_lookup: dict[str, tuple[RosterEntry, TeamRoster]],
+    *,
+    player_positions_by_name: dict[str, tuple[str, ...]] | None = None,
+    needed_positions: set[str] | None = None,
+    min_games: int = 5,
+    limit: int = 5,
+) -> list[TradePlayerProfile]:
+    """Find the top healthy unrostered NBA players available on waivers/free agency."""
+    candidates: list[tuple[float, TradePlayerProfile]] = []
+    out_statuses = {"OUT", "O", "SUSPENDED", "INJ", "IR"}
+
+    for name_key, stats in stats_by_name.items():
+        if name_key in roster_lookup:
+            continue
+        gp = stats.season_games_played if stats.season_games_played is not None else stats.games_played
+        if gp < min_games:
+            continue
+        injury = injuries_by_name.get(name_key)
+        if injury is not None and injury.status.strip().upper() in out_statuses:
+            continue
+
+        profile = build_player_profile(
+            name_key=name_key,
+            stats_by_name=stats_by_name,
+            injuries_by_name=injuries_by_name,
+            roster_lookup=roster_lookup,
+            player_positions_by_name=player_positions_by_name,
+        )
+        if profile.blended_fppg <= 0:
+            continue
+
+        # Small tiebreaker (+1.5) if the free agent fills a position your roster lost/needs
+        pos_bonus = 1.5 if (needed_positions and (set(profile.positions) & needed_positions)) else 0.0
+        # Slight penalty for Day-To-Day / Questionable waiver pickups
+        dtd_penalty = -1.5 if injury is not None else 0.0
+        rank_score = profile.blended_fppg + pos_bonus + dtd_penalty
+        candidates.append((rank_score, profile))
+
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    return [item[1] for item in candidates[:limit]]
+
+
+def find_drop_candidates(
+    my_roster: TeamRoster | None,
+    excluded_names: set[str],
+    stats_by_name: dict[str, PlayerStats],
+    injuries_by_name: dict[str, InjuryReport],
+    roster_lookup: dict[str, tuple[RosterEntry, TeamRoster]],
+    *,
+    player_positions_by_name: dict[str, tuple[str, ...]] | None = None,
+    limit: int = 3,
+) -> list[TradePlayerProfile]:
+    """Identify the weakest non-IR players on your roster to drop in a 1-for-2 / 2-for-3 deal."""
+    if my_roster is None:
+        return []
+    candidates: list[TradePlayerProfile] = []
+    for entry in my_roster.entries:
+        if entry.roster_status == RosterStatus.INJURED_RESERVE:
+            continue
+        key = normalize_player_name(entry.name)
+        if key in excluded_names:
+            continue
+        profile = build_player_profile(
+            name_key=key,
+            stats_by_name=stats_by_name,
+            injuries_by_name=injuries_by_name,
+            roster_lookup=roster_lookup,
+            player_positions_by_name=player_positions_by_name,
+        )
+        candidates.append(profile)
+    candidates.sort(key=lambda p: p.blended_fppg)
+    return candidates[:limit]
+
+
 def estimate_replacement_fppg(
     my_roster: TeamRoster | None,
     stats_by_name: dict[str, PlayerStats],
     fallback: float = 26.0,
 ) -> float:
-    """Estimate waiver/end-of-bench replacement FP/G for evaluating uneven (e.g. 2-for-1) trades."""
+    """Estimate waiver/end-of-bench replacement FP/G when waiver pool data is unavailable."""
     if my_roster is None:
         return fallback
     non_ir_scores: list[float] = []
@@ -184,7 +277,6 @@ def estimate_replacement_fppg(
     if len(non_ir_scores) < 3:
         return fallback
     non_ir_scores.sort()
-    # Average of bottom 2 non-IR players on your roster approximates drop/streaming value
     return round(sum(non_ir_scores[:2]) / 2.0, 2)
 
 
@@ -212,10 +304,11 @@ def evaluate_trade(
     rosters: dict[str, TeamRoster] | None = None,
     my_team_id: str = "",
     pos_limits: dict[str, int] | None = None,
+    player_positions_by_name: dict[str, tuple[str, ...]] | None = None,
     replacement_fppg: float | None = None,
     include_counters: bool = False,
 ) -> TradeAssessment:
-    """Evaluate a proposed fantasy basketball trade across value, trend, floor, injury, and roster fit."""
+    """Evaluate a proposed fantasy basketball trade across value, trend, floor, injury, waivers, and roster fit."""
     if not give_queries or not get_queries:
         raise ValueError("Both --give and --get must contain at least one player.")
 
@@ -227,8 +320,8 @@ def evaluate_trade(
     give_keys = [resolve_player_name(q, stats_by_name, rosters) for q in give_queries]
     get_keys = [resolve_player_name(q, stats_by_name, rosters) for q in get_queries]
 
-    give_players = [build_player_profile(k, stats_by_name, injuries_by_name, roster_lookup) for k in give_keys]
-    get_players = [build_player_profile(k, stats_by_name, injuries_by_name, roster_lookup) for k in get_keys]
+    give_players = [build_player_profile(k, stats_by_name, injuries_by_name, roster_lookup, player_positions_by_name) for k in give_keys]
+    get_players = [build_player_profile(k, stats_by_name, injuries_by_name, roster_lookup, player_positions_by_name) for k in get_keys]
 
     give_season = round(sum(p.season_fppg for p in give_players), 2)
     get_season = round(sum(p.season_fppg for p in get_players), 2)
@@ -239,22 +332,6 @@ def evaluate_trade(
     recent_delta = round(get_recent - give_recent, 2)
 
     my_roster = (rosters or {}).get(my_team_id) if my_team_id else None
-    rep_fppg = round(replacement_fppg, 2) if replacement_fppg is not None else estimate_replacement_fppg(my_roster, stats_by_name)
-
-    # Uneven trade adjustment: opening N slots adds N * replacement_fppg to the receiving side
-    slot_diff = len(give_players) - len(get_players)
-    adjusted_season_delta = round(season_delta + slot_diff * rep_fppg, 2)
-    adjusted_recent_delta = round(recent_delta + slot_diff * rep_fppg, 2)
-
-    # Best player in the deal
-    best_give = max(give_players, key=lambda p: p.blended_fppg)
-    best_get = max(get_players, key=lambda p: p.blended_fppg)
-    if best_get.blended_fppg > best_give.blended_fppg:
-        best_player_name = best_get.name
-        best_player_side = "GET"
-    else:
-        best_player_name = best_give.name
-        best_player_side = "GIVE"
 
     # Positional impact on your non-IR roster
     pos_before = _count_positions(my_roster.entries) if my_roster else {}
@@ -268,6 +345,70 @@ def evaluate_trade(
             pos = _primary_pos(p)
             if pos:
                 pos_after[pos] = pos_after.get(pos, 0) + 1
+
+    # Identify positions where post-trade depth is tight relative to active slot limits
+    needed_positions: set[str] = set()
+    for pos, limit_cnt in (pos_limits or {}).items():
+        if pos_after.get(pos, 0) <= limit_cnt:
+            needed_positions.add(pos)
+
+    # Uneven trade handling: suggest real waiver pickups (when opening slots) or drop candidates (when adding slots)
+    slot_diff = len(give_players) - len(get_players)
+    waiver_pickups: list[TradePlayerProfile] = []
+    drop_candidates: list[TradePlayerProfile] = []
+
+    if slot_diff > 0 and rosters:
+        waiver_pickups = find_best_waiver_pickups(
+            stats_by_name=stats_by_name,
+            injuries_by_name=injuries_by_name,
+            roster_lookup=roster_lookup,
+            player_positions_by_name=player_positions_by_name,
+            needed_positions=needed_positions or None,
+            limit=max(5, slot_diff + 2),
+        )
+    elif slot_diff < 0 and my_roster is not None:
+        drop_candidates = find_drop_candidates(
+            my_roster=my_roster,
+            excluded_names=set(give_keys),
+            stats_by_name=stats_by_name,
+            injuries_by_name=injuries_by_name,
+            roster_lookup=roster_lookup,
+            player_positions_by_name=player_positions_by_name,
+            limit=max(3, abs(slot_diff) + 1),
+        )
+
+    if replacement_fppg is not None:
+        rep_fppg = round(replacement_fppg, 2)
+        adjusted_season_delta = round(season_delta + slot_diff * rep_fppg, 2)
+        adjusted_recent_delta = round(recent_delta + slot_diff * rep_fppg, 2)
+    elif slot_diff > 0 and len(waiver_pickups) >= slot_diff:
+        chosen_waivers = waiver_pickups[:slot_diff]
+        waiver_season_add = sum(p.season_fppg for p in chosen_waivers)
+        waiver_recent_add = sum(p.recent_fppg for p in chosen_waivers)
+        rep_fppg = round(sum(p.blended_fppg for p in chosen_waivers) / slot_diff, 2)
+        adjusted_season_delta = round(season_delta + waiver_season_add, 2)
+        adjusted_recent_delta = round(recent_delta + waiver_recent_add, 2)
+    elif slot_diff < 0 and len(drop_candidates) >= abs(slot_diff):
+        chosen_drops = drop_candidates[: abs(slot_diff)]
+        drop_season_cost = sum(p.season_fppg for p in chosen_drops)
+        drop_recent_cost = sum(p.recent_fppg for p in chosen_drops)
+        rep_fppg = round(sum(p.blended_fppg for p in chosen_drops) / abs(slot_diff), 2)
+        adjusted_season_delta = round(season_delta - drop_season_cost, 2)
+        adjusted_recent_delta = round(recent_delta - drop_recent_cost, 2)
+    else:
+        rep_fppg = estimate_replacement_fppg(my_roster, stats_by_name)
+        adjusted_season_delta = round(season_delta + slot_diff * rep_fppg, 2)
+        adjusted_recent_delta = round(recent_delta + slot_diff * rep_fppg, 2)
+
+    # Best player in the deal
+    best_give = max(give_players, key=lambda p: p.blended_fppg)
+    best_get = max(get_players, key=lambda p: p.blended_fppg)
+    if best_get.blended_fppg > best_give.blended_fppg:
+        best_player_name = best_get.name
+        best_player_side = "GET"
+    else:
+        best_player_name = best_give.name
+        best_player_side = "GIVE"
 
     # Composite trade score (50% adjusted season, 50% adjusted recent, +1.5 bonus for best player)
     blended_delta = 0.5 * adjusted_season_delta + 0.5 * adjusted_recent_delta
@@ -296,6 +437,8 @@ def evaluate_trade(
         adjusted_recent_delta=adjusted_recent_delta,
         slot_diff=slot_diff,
         rep_fppg=rep_fppg,
+        waiver_pickups=waiver_pickups,
+        drop_candidates=drop_candidates,
         best_player_name=best_player_name,
         best_player_side=best_player_side,
         pos_before=pos_before,
@@ -318,6 +461,7 @@ def evaluate_trade(
             injuries_by_name=injuries_by_name,
             roster_lookup=roster_lookup,
             replacement_fppg=rep_fppg,
+            player_positions_by_name=player_positions_by_name,
         )
 
     return TradeAssessment(
@@ -340,6 +484,8 @@ def evaluate_trade(
         pos_after=pos_after,
         pos_limits=pos_limits or {},
         partner_team_name=partner_name,
+        waiver_pickups=waiver_pickups,
+        drop_candidates=drop_candidates,
         counters=counters,
     )
 
@@ -354,6 +500,8 @@ def _build_trade_reasons(
     adjusted_recent_delta: float,
     slot_diff: int,
     rep_fppg: float,
+    waiver_pickups: list[TradePlayerProfile],
+    drop_candidates: list[TradePlayerProfile],
     best_player_name: str,
     best_player_side: str,
     pos_before: dict[str, int],
@@ -364,10 +512,25 @@ def _build_trade_reasons(
 
     if slot_diff == 0:
         reasons.append(f"Raw FP/G delta: {season_delta:+.2f} season | {recent_delta:+.2f} last 14g.")
-    else:
-        slot_note = f"+{slot_diff} open slot" if slot_diff > 0 else f"{slot_diff} slot(s) (requires drop)"
+    elif slot_diff > 0:
+        if len(waiver_pickups) >= slot_diff:
+            picked = " + ".join(p.name for p in waiver_pickups[:slot_diff])
+            slot_note = f"+waiver pickup {picked}"
+        else:
+            slot_note = f"+{slot_diff} open slot(s) @ {rep_fppg:.1f} repl."
         reasons.append(
-            f"Adjusted FP/G delta ({slot_note} @ {rep_fppg:.1f} repl.): "
+            f"Adjusted FP/G delta ({slot_note}): "
+            f"{adjusted_season_delta:+.2f} season | {adjusted_recent_delta:+.2f} last 14g "
+            f"(raw {season_delta:+.2f} / {recent_delta:+.2f})."
+        )
+    else:
+        if len(drop_candidates) >= abs(slot_diff):
+            dropped = " + ".join(p.name for p in drop_candidates[: abs(slot_diff)])
+            slot_note = f"after dropping {dropped}"
+        else:
+            slot_note = f"{slot_diff} slot(s) @ {rep_fppg:.1f} drop cost"
+        reasons.append(
+            f"Adjusted FP/G delta ({slot_note}): "
             f"{adjusted_season_delta:+.2f} season | {adjusted_recent_delta:+.2f} last 14g "
             f"(raw {season_delta:+.2f} / {recent_delta:+.2f})."
         )
@@ -377,17 +540,14 @@ def _build_trade_reasons(
     else:
         reasons.append(f"You give up the best player in the deal ({best_player_name}).")
 
-    # Volatility / floor warning on incoming players
     volatile_in = [p for p in get_players if p.cv_fpts_pct >= 50.0]
     for p in volatile_in:
         reasons.append(f"Volatility risk on {p.name}: {p.cv_fpts_pct:.1f}% CV with a {p.p10_fpts:.1f} P10 floor.")
 
-    # Injury flags on incoming players
     for p in get_players:
         if p.injury is not None:
             reasons.append(f"Injury watch on incoming {p.name}: {p.injury.status}.")
 
-    # Positional balance impact
     if pos_before and pos_after and pos_before != pos_after:
         changes = []
         for pos in sorted(set(pos_before) | set(pos_after)):
@@ -411,9 +571,10 @@ def suggest_counters(
     injuries_by_name: dict[str, InjuryReport],
     roster_lookup: dict[str, tuple[RosterEntry, TeamRoster]],
     replacement_fppg: float,
+    player_positions_by_name: dict[str, tuple[str, ...]] | None = None,
     max_suggestions: int = 3,
 ) -> list[CounterOfferSuggestion]:
-    """Scan the trade partner's roster for fairer 2-for-2 or 2-for-1 counter-offers."""
+    """Scan the trade partner's roster for fairer 2-for-2, 3-for-2, or 2-for-1 counter-offers."""
     partner_profiles: list[TradePlayerProfile] = []
     for entry in partner_roster.entries:
         if entry.roster_status == RosterStatus.INJURED_RESERVE:
@@ -423,6 +584,7 @@ def suggest_counters(
             stats_by_name,
             injuries_by_name,
             roster_lookup,
+            player_positions_by_name,
         )
         if prof.season_fppg > 0:
             partner_profiles.append(prof)
@@ -437,6 +599,7 @@ def suggest_counters(
     # Strategy A: Keep the strongest incoming player, swap out the weakest incoming player for a better partner asset
     if len(get_players) >= 2:
         anchor = max(get_players, key=lambda p: p.blended_fppg)
+        slot_diff = len(give_players) - 2
         for alt in partner_profiles:
             if alt.name == anchor.name:
                 continue
@@ -447,10 +610,11 @@ def suggest_counters(
 
             s_delta = round((anchor.season_fppg + alt.season_fppg) - give_season, 2)
             r_delta = round((anchor.recent_fppg + alt.recent_fppg) - give_recent, 2)
-            blended = 0.5 * s_delta + 0.5 * r_delta
-            # Look for fair-to-favorable counters (-1.5 to +8.0 FP/G for you)
+            adj_s = s_delta + slot_diff * replacement_fppg
+            adj_r = r_delta + slot_diff * replacement_fppg
+            blended = round(0.5 * adj_s + 0.5 * adj_r, 2)
             if -1.5 <= blended <= 8.0:
-                score = abs(blended - 2.0)  # Prefer slight win (+2 FP/G) that partner might accept
+                score = abs(blended - 2.0)
                 candidates.append(
                     (
                         score,
@@ -459,7 +623,7 @@ def suggest_counters(
                             get_names=(anchor.name, alt.name),
                             season_delta=s_delta,
                             recent_delta=r_delta,
-                            adjusted_delta=round(blended, 2),
+                            adjusted_delta=blended,
                             summary=(
                                 f"Swap out weakest piece for {alt.name} "
                                 f"({alt.season_fppg:.1f} season / {alt.recent_fppg:.1f} L14, "
@@ -506,8 +670,10 @@ def suggest_counters(
 
 
 def format_trade_report(assessment: TradeAssessment) -> str:
-    """Format a clean, readable trade analysis table and verdict."""
+    """Format a clean, readable trade analysis table, waiver pickups/drops, and verdict."""
     partner_hdr = f" with {assessment.partner_team_name}" if assessment.partner_team_name else ""
+    slot_diff = len(assessment.give_players) - len(assessment.get_players)
+
     lines = [
         f"Trade Assessment{partner_hdr}: {assessment.verdict}",
         "",
@@ -530,16 +696,32 @@ def format_trade_report(assessment: TradeAssessment) -> str:
             )
             lines.append("-" * 88)
         else:
+            # Show the top waiver pickup(s) inline right under GET for uneven consolidation trades
+            if slot_diff > 0 and len(assessment.waiver_pickups) >= slot_diff:
+                for pickup in assessment.waiver_pickups[:slot_diff]:
+                    pos_str = "/".join(pickup.positions)[:4] if pickup.positions else "-"
+                    inj_str = pickup.injury.status if pickup.injury else "-"
+                    lines.append(
+                        f"{'+ADD':<5} {pickup.name[:22]:<22} {pos_str:<4} {pickup.season_gp:>3} "
+                        f"{pickup.season_fppg:>6.2f} {pickup.recent_fppg:>6.2f} {pickup.mean_fpm:>6.3f} "
+                        f"{pickup.p10_fpts:>5.1f} {pickup.p90_fpts:>5.1f} {pickup.cv_fpts_pct:>5.1f}  {inj_str}"
+                    )
             lines.append(
                 f"{'':<5} {'TOTAL GET':<22} {'':<4} {'':>3} " f"{assessment.get_season_total:>6.2f} {assessment.get_recent_total:>6.2f}"
             )
 
     lines.append("=" * 88)
     lines.append(f"NET DELTA (Raw):      {assessment.season_delta:+.2f} Season FP/G | {assessment.recent_delta:+.2f} L14 FP/G")
-    if len(assessment.give_players) != len(assessment.get_players):
+    if slot_diff != 0:
+        if slot_diff > 0 and len(assessment.waiver_pickups) >= slot_diff:
+            label = f"incl. {' + '.join(p.name for p in assessment.waiver_pickups[:slot_diff])}"
+        elif slot_diff < 0 and len(assessment.drop_candidates) >= abs(slot_diff):
+            label = f"after dropping {' + '.join(p.name for p in assessment.drop_candidates[: abs(slot_diff)])}"
+        else:
+            label = f"repl. {assessment.replacement_fppg:.1f} FP/G"
         lines.append(
             f"NET DELTA (Adjusted): {assessment.adjusted_season_delta:+.2f} Season FP/G | "
-            f"{assessment.adjusted_recent_delta:+.2f} L14 FP/G (repl. {assessment.replacement_fppg:.1f} FP/G)"
+            f"{assessment.adjusted_recent_delta:+.2f} L14 FP/G ({label})"
         )
 
     lines.append("")
@@ -547,15 +729,36 @@ def format_trade_report(assessment: TradeAssessment) -> str:
     for reason in assessment.reasons:
         lines.append(f"- {reason}")
 
+    if slot_diff > 0 and assessment.waiver_pickups:
+        lines.append("")
+        lines.append(f"TOP WAIVER PICKUPS TO EVEN OUT TRADE ({slot_diff} open slot{'s' if slot_diff > 1 else ''}):")
+        for idx, p in enumerate(assessment.waiver_pickups, start=1):
+            pos_str = "/".join(p.positions) if p.positions else "-"
+            inj_note = f" [{p.injury.status}]" if p.injury else ""
+            lines.append(
+                f"  {idx}. {p.name} ({p.nba_team}, {pos_str}) - "
+                f"{p.season_fppg:.1f} Seas / {p.recent_fppg:.1f} L14 | "
+                f"{p.mean_fpm:.2f} FP/M | P10 {p.p10_fpts:.1f} | {p.season_gp}g{inj_note}"
+            )
+
+    if slot_diff < 0 and assessment.drop_candidates:
+        n_drops = abs(slot_diff)
+        lines.append("")
+        lines.append(f"SUGGESTED DROP CANDIDATES ({n_drops} slot{'s' if n_drops > 1 else ''} needed):")
+        for idx, p in enumerate(assessment.drop_candidates, start=1):
+            pos_str = "/".join(p.positions) if p.positions else "-"
+            lines.append(f"  {idx}. {p.name} ({p.nba_team}, {pos_str}) - " f"{p.season_fppg:.1f} Seas / {p.recent_fppg:.1f} L14")
+
     if assessment.counters:
         lines.append("")
         lines.append(f"SUGGESTED COUNTERS ({assessment.partner_team_name}):")
         for counter in assessment.counters:
             give_str = " + ".join(counter.give_names)
             get_str = " + ".join(counter.get_names)
+            adj_str = f" | Adj {counter.adjusted_delta:+.1f}" if len(counter.give_names) != len(counter.get_names) else ""
             lines.append(
                 f"- Give ({give_str}) for ({get_str}) -> "
-                f"Seas {counter.season_delta:+.1f} | L14 {counter.recent_delta:+.1f} | {counter.summary}"
+                f"Seas {counter.season_delta:+.1f} | L14 {counter.recent_delta:+.1f}{adj_str} | {counter.summary}"
             )
 
     return "\n".join(lines)

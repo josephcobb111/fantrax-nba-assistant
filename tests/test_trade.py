@@ -216,3 +216,111 @@ def test_cli_trade_check(tmp_path: Path, capsys):
     out = capsys.readouterr().out
     assert "Trade Assessment with davidn13: DECLINE" in out
     assert "Amen Thompson" in out
+
+
+def test_evaluate_3_for_2_suggests_best_healthy_waiver_pickups_and_resolves_og():
+    stats = _sample_stats()
+    stats["og anunoby"] = PlayerStats(
+        "OG Anunoby",
+        "NYK",
+        14,
+        season_games_played=30,
+        season_fppg=36.0,
+        recent_fppg=37.0,
+        mean_fpm=1.08,
+        p10_fpts=20.0,
+        p90_fpts=52.0,
+        cv_fpts_pct=33.0,
+    )
+    stats["bogdan bogdanovic"] = PlayerStats(
+        "Bogdan Bogdanovic",
+        "ATL",
+        14,
+        season_games_played=25,
+        season_fppg=22.0,
+        recent_fppg=21.0,
+    )
+    # Unrostered healthy free agent on waivers
+    stats["waiver gem"] = PlayerStats(
+        "Waiver Gem",
+        "ORL",
+        14,
+        season_games_played=28,
+        season_fppg=31.0,
+        recent_fppg=33.0,
+        mean_fpm=1.05,
+        p10_fpts=18.0,
+        p90_fpts=45.0,
+        cv_fpts_pct=32.0,
+    )
+    # Unrostered injured Out free agent (must be skipped!)
+    stats["injured waiver"] = PlayerStats(
+        "Injured Waiver",
+        "MIA",
+        14,
+        season_games_played=20,
+        season_fppg=40.0,
+        recent_fppg=40.0,
+    )
+
+    rosters = _sample_rosters()
+    rosters["my_team"].entries.append(RosterEntry("p9", "Nikola Vucevic", "CHI", "C", ("C",), RosterStatus.ACTIVE, fantrax_fppg=15.34))
+    rosters["david"].entries.append(RosterEntry("p10", "OG Anunoby", "NYK", "F", ("F",), RosterStatus.ACTIVE))
+    stats["nikola vucevic"] = PlayerStats(
+        "Nikola Vucevic",
+        "CHI",
+        14,
+        season_games_played=28,
+        season_fppg=15.34,
+        recent_fppg=19.50,
+    )
+
+    injuries = {"injured waiver": InjuryReport("Injured Waiver", "MIA", "Out", "Ankle")}
+    pos_map = {"waiver gem": ("G",), "bogdan bogdanovic": ("G",)}
+
+    assessment = evaluate_trade(
+        give_queries=["Harden", "Harper", "Vucevic"],
+        get_queries=["Amen Thompson", "OG"],
+        stats_by_name=stats,
+        injuries_by_name=injuries,
+        rosters=rosters,
+        my_team_id="my_team",
+        pos_limits={"G": 4, "F": 4, "C": 2},
+        player_positions_by_name=pos_map,
+    )
+
+    # "OG" must resolve cleanly to OG Anunoby (not Bogdan Bogdanovic)
+    assert [p.name for p in assessment.get_players] == ["Amen Thompson", "OG Anunoby"]
+    # Top waiver pickup must be Waiver Gem (NOT Injured Waiver)
+    assert assessment.waiver_pickups[0].name == "Waiver Gem"
+    assert all(p.name != "Injured Waiver" for p in assessment.waiver_pickups)
+    assert assessment.waiver_pickups[0].positions == ("G",)
+
+    # Adjusted season delta uses Waiver Gem's actual 31.0 season FP/G
+    expected_raw = round((39.50 + 36.0) - (39.78 + 33.68 + 15.34), 2)
+    assert assessment.season_delta == expected_raw
+    assert assessment.adjusted_season_delta == round(expected_raw + 31.0, 2)
+
+    report = format_trade_report(assessment)
+    assert "+ADD  Waiver Gem" in report
+    assert "TOP WAIVER PICKUPS TO EVEN OUT TRADE (1 open slot):" in report
+
+
+def test_evaluate_1_for_2_suggests_drop_candidates():
+    stats = _sample_stats()
+    rosters = _sample_rosters()
+
+    assessment = evaluate_trade(
+        give_queries=["James Harden"],
+        get_queries=["Pascal Siakam", "Tyler Herro"],
+        stats_by_name=stats,
+        injuries_by_name={},
+        rosters=rosters,
+        my_team_id="my_team",
+    )
+
+    # Weakest non-IR bench player on my_team is Bench Big (21.0 FP/G)
+    assert assessment.drop_candidates[0].name == "Bench Big"
+    assert assessment.adjusted_season_delta == round((36.16 + 34.11) - 39.78 - 21.0, 2)
+    report = format_trade_report(assessment)
+    assert "SUGGESTED DROP CANDIDATES (1 slot needed):" in report
