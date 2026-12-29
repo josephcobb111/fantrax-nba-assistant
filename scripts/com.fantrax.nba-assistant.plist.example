@@ -8,13 +8,13 @@
     <key>ProgramArguments</key>
     <array>
         <!-- Replace with the path to your venv's fantrax-nba binary -->
-        <string>/Users/josephcobb/workspace/repositories/fantrax-nba-assistant/.venv/bin/fantrax-nba</string>
+        <string>/path/to/fantrax-nba-assistant/.venv/bin/fantrax-nba</string>
         <string>run-all</string>
         <string>--always-notify</string>
     </array>
 
     <key>WorkingDirectory</key>
-    <string>/Users/josephcobb/workspace/repositories/fantrax-nba-assistant</string>
+    <string>/path/to/fantrax-nba-assistant</string>
 
     <!-- Run every Monday at 9:00 AM local time (Weekday 1 = Monday) -->
     <key>StartCalendarInterval</key>
@@ -28,8 +28,8 @@
     </dict>
 
     <key>StandardOutPath</key>
-    <string>/Users/josephcobb/workspace/repositories/fantrax-nba-assistant/logs/launchd.out.log</string>
+    <string>/path/to/fantrax-nba-assistant/logs/launchd.weekly.out.log</string>
     <key>StandardErrorPath</key>
-    <string>/Users/josephcobb/workspace/repositories/fantrax-nba-assistant/logs/launchd.err.log</string>
+    <string>/path/to/fantrax-nba-assistant/logs/launchd.weekly.err.log</string>
 </dict>
 </plist>

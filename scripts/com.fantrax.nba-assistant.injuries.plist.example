@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.fantrax.nba-assistant.injuries</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <!-- Replace with the path to your venv's fantrax-nba binary -->
+        <string>/path/to/fantrax-nba-assistant/.venv/bin/fantrax-nba</string>
+        <string>injury-check</string>
+    </array>
+
+    <key>WorkingDirectory</key>
+    <string>/path/to/fantrax-nba-assistant</string>
+
+    <!-- Run every 2 hours (7200 seconds); alerts only when injury status changes -->
+    <key>StartInterval</key>
+    <integer>7200</integer>
+
+    <key>StandardOutPath</key>
+    <string>/path/to/fantrax-nba-assistant/logs/launchd.injuries.out.log</string>
+    <key>StandardErrorPath</key>
+    <string>/path/to/fantrax-nba-assistant/logs/launchd.injuries.err.log</string>
+</dict>
+</plist>

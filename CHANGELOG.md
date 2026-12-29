@@ -2,4 +2,12 @@
 
 ## 0.1.0
 
-The initial setup of this project: Fantrax NBA points-league lineup scanner, ESPN NBA injury monitor, and macOS iMessage / Twilio SMS alerts.
+Initial release of `fantrax_nba_assistant`:
+
+* **Dual-Mode Fantrax Client (`fantrax.py`):** Supports the official Fantrax Developer API (`fxea/general` with `FANTRAX_API_KEY`) and automatic fallback to the internal web API (`fxpa/req` with `FANTRAX_COOKIE`), including exact `period_date` mapping, league scoring-weight inspection, and UTF-8 mojibake repair.
+* **Daily & Weekly Lineup Auditor (`lineup-check`):** Day-by-day bipartite slot matching aligned to each Fantrax scoring period's exact NBA schedule date; flags open active slots, injured or non-playing starters (only when a healthy playing bench replacement exists), and higher-FP/G bench upgrades.
+* **Stateful NBA Injury Monitor (`injury-check`, `run-all`):** Tracks ESPN NBA injury updates with delta-only macOS iMessage / Twilio SMS alerts and deduplicated auth-expiry notifications.
+* **Dual Scoring Validation & Volatility (`validate-scoring`, `volatility`):** Validates league scoring weights and compares manual `nba_api` `LeagueGameLog` scoring (including `OREB` and mutually exclusive `2DO`/`3D`/`4D` bonuses) against Fantrax `FP/G`, plus floor/ceiling/CV% summaries and CSV export.
+* **Trade Assessor (`trade-check`):** Evaluates multi-player trades with league-exact scoring, volatility, injury risk, positional impact, real waiver-wire pickup or drop suggestions for uneven deals, and strict-upgrade counter-offers (`--counters`).
+* **Positional Roster Balance Simulator (`balance-check`):** Return-date-aware multi-week optimal daily lineup simulation quantifying bench overflow, leave-one-out marginal FP/week, IR activation/drop timelines (`--drop`, `--steady-state`, `--include-ir`), and counterfactual position-rebalance impact.
+* **Automation & Packaging:** `cookiecutter-pypackage` structure, Sphinx + MyST docs, and macOS `launchd` templates for weekly lineup heartbeats and periodic injury monitoring.
