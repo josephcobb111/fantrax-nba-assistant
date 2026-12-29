@@ -194,3 +194,5 @@ def test_balance_return_date_aware_keeps_dropped_player_until_ir_returns():
     # Guard Five was kept for days 0, 1, 2, 3 (4 days) and dropped on 2027-01-05!
     assert g5_u.scheduled_games == 4
     assert any("2027-01-05: auto-drop Guard Five" in ev for ev in res.timeline_events)
+    # Counterfactual G -> F swap must target a healthy full-window Guard, NOT the late-returning IR star
+    assert res.scenarios and res.scenarios[0].candidate_out_name != "IR Star Guard"

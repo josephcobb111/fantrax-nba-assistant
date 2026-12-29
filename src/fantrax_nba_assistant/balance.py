@@ -238,6 +238,7 @@ def _median_swap_gain_fp_week(
             primary_pos=new_pos,
             eligible_positions=(new_pos,),
             fppg=new_fppg,
+            available_from=removed.available_from if removed else None,
             dropped_on=removed.dropped_on if removed else None,
         )
         cap, _, _, _ = simulate_schedule(
@@ -646,9 +647,18 @@ def analyze_roster_balance(
     if not deficit_positions:
         deficit_positions = [s.position for s in pos_summaries if s.position not in surplus_positions and s.empty_slot_days > 0]
 
+    full_window_names = {
+        p.name for p in active_sim_players if p.available_from is None and p.dropped_on is None and not p.is_ir and not p.is_out
+    }
+
     scenarios: list[RebalanceScenario] = []
     for from_pos in surplus_positions:
-        pos_candidates = [u for u in player_utils if u.primary_pos == from_pos and u.scheduled_games > 0 and u.name in end_rostered_names]
+        # Prefer healthy full-window players for apples-to-apples counterfactual swaps
+        pos_candidates = [u for u in player_utils if u.primary_pos == from_pos and u.scheduled_games > 0 and u.name in full_window_names]
+        if not pos_candidates:
+            pos_candidates = [
+                u for u in player_utils if u.primary_pos == from_pos and u.scheduled_games > 0 and u.name in end_rostered_names
+            ]
         if not pos_candidates:
             pos_candidates = [u for u in player_utils if u.primary_pos == from_pos and u.scheduled_games > 0]
         if not pos_candidates:
