@@ -56,8 +56,10 @@ class AnalysisConfig:
     lookback_games: int = 14
     schedule_window_days: int = 7
     min_bench_upgrade_points: float = 10.0
+    min_daily_fppg_upgrade: float = 2.0
     high_scorer_fppg_threshold: float = 30.0
     validation_tolerance_fppg: float = 0.5
+    fppg_source: str = "recent"  # recent | season | fantrax
     nba_season: str = ""
 
     def resolved_season(self, today: date | None = None) -> str:
@@ -125,8 +127,10 @@ def load_config(
         lookback_games=int(analysis_raw.get("lookback_games", 14)),
         schedule_window_days=int(analysis_raw.get("schedule_window_days", 7)),
         min_bench_upgrade_points=float(analysis_raw.get("min_bench_upgrade_points", 10.0)),
+        min_daily_fppg_upgrade=float(analysis_raw.get("min_daily_fppg_upgrade", 2.0)),
         high_scorer_fppg_threshold=float(analysis_raw.get("high_scorer_fppg_threshold", 30.0)),
         validation_tolerance_fppg=float(analysis_raw.get("validation_tolerance_fppg", 0.5)),
+        fppg_source=str(analysis_raw.get("fppg_source", "recent") or "recent").strip().lower(),
         nba_season=str(analysis_raw.get("nba_season", "") or ""),
     )
 

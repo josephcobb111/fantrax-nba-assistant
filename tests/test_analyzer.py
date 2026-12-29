@@ -145,3 +145,156 @@ def test_analyze_lineup_flags_bench_upgrade_injured_starter_and_healthy_ir():
     assert "SUGGESTED SWAPS" in report
     assert "HEALTHY ON IR" in report
     assert "Tyrese Maxey" in report
+
+
+def test_daily_auto_roster_catches_injured_starter_lower_fppg_and_open_slot():
+    from fantrax_nba_assistant.analyzer import analyze_weekly_lineups, format_weekly_lineup_report
+
+    day1 = TeamRoster(
+        team_id="t1",
+        team_name="itstheshoes",
+        period=71,
+        period_label="Tue Dec 29",
+        empty_active_slots=("C",),
+        entries=[
+            # Failure #1: Active starter is OUT while healthy guard plays on bench
+            RosterEntry(
+                "p1",
+                "Anthony Edwards",
+                "MIN",
+                "G",
+                ("G",),
+                RosterStatus.ACTIVE,
+                opponent="@DEN Tue 9:00PM",
+                has_game=True,
+                fantrax_injury_status="Out",
+            ),
+            # Failure #2: Lower FP/G active forward while higher FP/G forward plays on bench
+            RosterEntry(
+                "p2",
+                "Tari Eason",
+                "HOU",
+                "F",
+                ("F",),
+                RosterStatus.ACTIVE,
+                opponent="@LAL Tue 10:30PM",
+                has_game=True,
+            ),
+            # Healthy guard on bench with a game -> should replace injured Anthony Edwards
+            RosterEntry(
+                "p3",
+                "Dyson Daniels",
+                "ATL",
+                "G",
+                ("G",),
+                RosterStatus.RESERVE,
+                opponent="CHI Tue 7:00PM",
+                has_game=True,
+            ),
+            # Higher-scoring forward on bench with a game -> should replace Tari Eason
+            RosterEntry(
+                "p4",
+                "Julius Randle",
+                "MIN",
+                "F",
+                ("F",),
+                RosterStatus.RESERVE,
+                opponent="@DEN Tue 9:00PM",
+                has_game=True,
+            ),
+            # Center on bench with a game -> should fill empty [C] slot
+            RosterEntry(
+                "p5",
+                "Nikola Vucevic",
+                "CHI",
+                "C",
+                ("C",),
+                RosterStatus.RESERVE,
+                opponent="@ATL Tue 7:00PM",
+                has_game=True,
+            ),
+            # High-scoring bench player WITHOUT a game today -> must NOT be recommended!
+            RosterEntry(
+                "p6",
+                "Karl-Anthony Towns",
+                "NYK",
+                "C",
+                ("C",),
+                RosterStatus.RESERVE,
+                opponent="",
+                has_game=False,
+            ),
+        ],
+    )
+
+    stats = {
+        "anthony edwards": PlayerStats("Anthony Edwards", "MIN", 14, recent_fppg=51.5),
+        "tari eason": PlayerStats("Tari Eason", "HOU", 14, recent_fppg=27.7),
+        "dyson daniels": PlayerStats("Dyson Daniels", "ATL", 14, recent_fppg=44.6),
+        "julius randle": PlayerStats("Julius Randle", "MIN", 14, recent_fppg=36.8),
+        "nikola vucevic": PlayerStats("Nikola Vucevic", "CHI", 14, recent_fppg=19.5),
+        "karl anthony towns": PlayerStats("Karl-Anthony Towns", "NYK", 14, recent_fppg=52.3),
+    }
+
+    result = analyze_weekly_lineups(
+        daily_rosters=[day1],
+        stats_by_name=stats,
+        injuries_by_name={},
+        scoring=DEFAULT_SCORING,
+        analysis_config=AnalysisConfig(min_daily_fppg_upgrade=2.0),
+    )
+
+    assert result.has_alerts
+    issues = result.days[0].issues
+    types = {i.issue_type for i in issues}
+    assert types == {"OPEN_SLOT", "INJURED_STARTER", "LOWER_FPPG_STARTER"}
+
+    # Ensure KAT (no game today) is never recommended
+    recommended_bench = {i.bench_player.entry.name for i in issues if i.bench_player}
+    assert "Karl-Anthony Towns" not in recommended_bench
+    assert recommended_bench == {"Nikola Vucevic", "Dyson Daniels", "Julius Randle"}
+
+    report = format_weekly_lineup_report(result)
+    assert "Tue Dec 29 (P71):" in report
+    assert "[OPEN SLOT] Start Nikola Vucevic" in report
+    assert "[INJURED] Start Dyson Daniels" in report
+    assert "[FP/G +9.1] Start Julius Randle" in report
+
+
+def test_daily_auto_roster_handles_flex_slot_shuffle():
+    from fantrax_nba_assistant.analyzer import analyze_daily_roster
+
+    roster = TeamRoster(
+        team_id="t1",
+        team_name="Flex Test",
+        period=72,
+        period_label="Wed Dec 30",
+        entries=[
+            # Weak starter in PG slot
+            RosterEntry("p1", "Weak PG", "DET", "PG", ("PG",), RosterStatus.ACTIVE, opponent="vs NYK", has_game=True),
+            # Dual-eligible PG/C starter sitting in C slot
+            RosterEntry("p2", "Flex Star", "DEN", "C", ("PG", "C"), RosterStatus.ACTIVE, opponent="vs LAL", has_game=True),
+            # Strong pure C on bench -> cannot go straight into PG, must move Flex Star C->PG!
+            RosterEntry("p3", "Big Center", "NYK", "C", ("C",), RosterStatus.RESERVE, opponent="@DET", has_game=True),
+        ],
+    )
+    stats = {
+        "weak pg": PlayerStats("Weak PG", "DET", 14, recent_fppg=18.0),
+        "flex star": PlayerStats("Flex Star", "DEN", 14, recent_fppg=50.0),
+        "big center": PlayerStats("Big Center", "NYK", 14, recent_fppg=42.0),
+    }
+
+    audit = analyze_daily_roster(
+        roster=roster,
+        stats_by_name=stats,
+        injuries_by_name={},
+        scoring=DEFAULT_SCORING,
+        analysis_config=AnalysisConfig(min_daily_fppg_upgrade=2.0),
+    )
+
+    assert len(audit.issues) == 1
+    issue = audit.issues[0]
+    assert issue.issue_type == "LOWER_FPPG_STARTER"
+    assert issue.bench_player is not None and issue.bench_player.entry.name == "Big Center"
+    assert issue.starter_player is not None and issue.starter_player.entry.name == "Weak PG"
+    assert "move Flex Star C->PG" in issue.slot_moves

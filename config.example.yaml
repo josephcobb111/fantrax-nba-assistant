@@ -29,8 +29,11 @@ analysis:
   lookback_games: 14
   # Number of upcoming days to count scheduled NBA games (7 = weekly matchup)
   schedule_window_days: 7
-  # Minimum projected weekly fantasy-point advantage for a bench player over a starter
-  # before flagging a swap recommendation
+  # Minimum FP/G advantage required on a given game day to flag a bench-over-starter swap
+  min_daily_fppg_upgrade: 2.0
+  # Which FP/G metric to compare on daily checks: recent (last N games) | season | fantrax
+  fppg_source: "recent"
+  # Minimum projected weekly fantasy-point advantage for aggregate weekly comparisons
   min_bench_upgrade_points: 10.0
   # Also alert if a healthy player on your bench averages at least this many FPTS/game
   high_scorer_fppg_threshold: 30.0

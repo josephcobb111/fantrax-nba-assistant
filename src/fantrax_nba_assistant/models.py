@@ -65,6 +65,9 @@ class RosterEntry:
     fantrax_fppg: float | None = None
     fantrax_total_fpts: float | None = None
     fantrax_gp: int | None = None
+    opponent: str = ""
+    has_game: bool | None = None
+    fantrax_injury_status: str | None = None
 
 
 @dataclass(frozen=True)
@@ -74,7 +77,9 @@ class TeamRoster:
     team_id: str
     team_name: str
     period: int | None
+    period_label: str = ""
     entries: list[RosterEntry] = field(default_factory=list)
+    empty_active_slots: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -148,10 +153,10 @@ class PlayerEvaluation:
 
     @property
     def is_out(self) -> bool:
-        """Return True if the player is ruled Out, Suspended, or Injured."""
+        """Return True if the player is ruled Out, Suspended, IR, or Injured."""
         if not self.injury:
             return False
-        return self.injury.status.strip().upper() in {"OUT", "O", "SUSPENDED", "INJ"}
+        return self.injury.status.strip().upper() in {"OUT", "O", "SUSPENDED", "INJ", "IR"}
 
     @property
     def is_questionable(self) -> bool:
@@ -194,6 +199,48 @@ class LineupAuditResult:
     def has_alerts(self) -> bool:
         """Return True if the lineup audit produced at least one actionable alert."""
         return bool(self.swap_recommendations or self.high_scorers_on_bench or self.injured_starters or self.healthy_on_ir)
+
+
+@dataclass(frozen=True)
+class DailySwapIssue:
+    """A specific auto-roster failure detected on a single scoring day."""
+
+    issue_type: str  # "OPEN_SLOT" | "INJURED_STARTER" | "IDLE_STARTER" | "LOWER_FPPG_STARTER"
+    starter_player: PlayerEvaluation | None
+    bench_player: PlayerEvaluation | None
+    fppg_gain: float
+    reason: str
+    target_slot: str = ""
+    slot_moves: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class DailyLineupAudit:
+    """Lineup audit findings for a single scoring day/period."""
+
+    period: int | None
+    period_label: str
+    issues: list[DailySwapIssue] = field(default_factory=list)
+    evaluations: list[PlayerEvaluation] = field(default_factory=list)
+
+    @property
+    def has_alerts(self) -> bool:
+        """Return True if any auto-roster issues were found on this day."""
+        return bool(self.issues)
+
+
+@dataclass(frozen=True)
+class WeeklyLineupAuditResult:
+    """Aggregated day-by-day lineup audit across a multi-day scoring window."""
+
+    team_name: str
+    days: list[DailyLineupAudit] = field(default_factory=list)
+    healthy_on_ir: list[PlayerEvaluation] = field(default_factory=list)
+
+    @property
+    def has_alerts(self) -> bool:
+        """Return True if any day has an auto-roster issue or a healthy player sits on IR."""
+        return any(day.has_alerts for day in self.days) or bool(self.healthy_on_ir)
 
 
 @dataclass(frozen=True)

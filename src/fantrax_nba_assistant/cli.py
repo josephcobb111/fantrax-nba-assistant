@@ -6,7 +6,7 @@ import argparse
 import sys
 from pathlib import Path
 
-from fantrax_nba_assistant.analyzer import analyze_lineup, format_lineup_report, format_validation_report, validate_scoring
+from fantrax_nba_assistant.analyzer import analyze_weekly_lineups, format_validation_report, format_weekly_lineup_report, validate_scoring
 from fantrax_nba_assistant.config import AppConfig, load_config
 from fantrax_nba_assistant.fantrax import FantraxAPIError, FantraxAuthError, FantraxClient
 from fantrax_nba_assistant.injuries import InjuryClient
@@ -36,9 +36,10 @@ def build_parser() -> argparse.ArgumentParser:
     # lineup-check
     p_lineup = subparsers.add_parser(
         "lineup-check",
-        help="Scan your roster for high scorers on the bench and injured starters",
+        help="Scan your daily lineups over the upcoming week for injured starters and higher-FP/G bench swaps",
     )
-    p_lineup.add_argument("--period", type=int, default=None, help="Fantrax scoring period")
+    p_lineup.add_argument("--period", type=int, default=None, help="Starting Fantrax scoring period")
+    p_lineup.add_argument("--days", type=int, default=None, help="Number of upcoming days to scan (default from config.yaml)")
     p_lineup.add_argument("--dry-run", action="store_true", help="Print report to console without sending text")
     p_lineup.add_argument(
         "--always-notify",
@@ -89,7 +90,8 @@ def build_parser() -> argparse.ArgumentParser:
         "run-all",
         help="Run both lineup-check and injury-check",
     )
-    p_all.add_argument("--period", type=int, default=None, help="Fantrax scoring period")
+    p_all.add_argument("--period", type=int, default=None, help="Starting Fantrax scoring period")
+    p_all.add_argument("--days", type=int, default=None, help="Number of upcoming days to scan (default from config.yaml)")
     p_all.add_argument("--dry-run", action="store_true", help="Print reports without sending text")
     p_all.add_argument(
         "--always-notify",
@@ -184,16 +186,19 @@ def cmd_lineup_check(
     injuries_client: InjuryClient,
     *,
     period: int | None = None,
+    days: int | None = None,
     dry_run: bool = False,
     always_notify: bool = False,
 ) -> int:
-    """Run the points-league lineup scan and dispatch any alerts."""
+    """Run the day-by-day auto-roster lineup audit across the upcoming window."""
     league_id = _require_league_id(cfg)
-    roster = fantrax.find_team_roster(
+    scan_days = days if days is not None else cfg.analysis.schedule_window_days
+    daily_rosters = fantrax.get_multi_day_rosters(
         league_id=league_id,
         team_id=cfg.team_id,
         team_name=cfg.team_name,
-        period=period,
+        start_period=period,
+        days=scan_days,
     )
     if not dry_run:
         _auth_state_for(cfg).clear()
@@ -204,20 +209,23 @@ def cmd_lineup_check(
         last_n_games=cfg.analysis.lookback_games,
         scoring=cfg.scoring,
     )
-    upcoming_games = nba_stats.get_upcoming_game_counts(
-        days=cfg.analysis.schedule_window_days,
-    )
     injuries = injuries_client.get_nba_injuries()
 
-    result = analyze_lineup(
-        roster=roster,
+    # If Fantrax already gave per-day opponent info (`has_game`), skip extra ESPN schedule calls
+    needs_schedule = any(e.has_game is None for r in daily_rosters for e in r.entries)
+    playing_teams_by_day: list[set[str] | None] | None = None
+    if needs_schedule:
+        playing_teams_by_day = [s for s in nba_stats.get_daily_playing_teams(days=len(daily_rosters))]
+
+    result = analyze_weekly_lineups(
+        daily_rosters=daily_rosters,
         stats_by_name=stats_by_name,
-        upcoming_games_by_team=upcoming_games,
         injuries_by_name=injuries,
         scoring=cfg.scoring,
         analysis_config=cfg.analysis,
+        playing_teams_by_day=playing_teams_by_day,
     )
-    report = format_lineup_report(result)
+    report = format_weekly_lineup_report(result)
 
     if result.has_alerts or always_notify or dry_run:
         notifier = build_notifier(cfg.notifications, dry_run=dry_run)
@@ -373,6 +381,7 @@ def main(argv: list[str] | None = None) -> int:
                 nba_stats,
                 injuries_client,
                 period=args.period,
+                days=args.days,
                 dry_run=args.dry_run,
                 always_notify=args.always_notify,
             )
@@ -384,6 +393,7 @@ def main(argv: list[str] | None = None) -> int:
                 nba_stats,
                 injuries_client,
                 period=args.period,
+                days=args.days,
                 dry_run=args.dry_run,
                 always_notify=args.always_notify,
             )

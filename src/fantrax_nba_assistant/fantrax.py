@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 import requests
@@ -18,6 +19,16 @@ _DEFAULT_STATUS_ID_MAP: dict[str, RosterStatus] = {
     "3": RosterStatus.INJURED_RESERVE,
     "4": RosterStatus.MINORS,
 }
+
+_FXPA_INJURY_ICON_MAP: dict[str, str] = {
+    "30": "Out",
+    "2": "IR",
+    "6": "Suspended",
+    "1": "Day-To-Day",
+}
+
+_HTML_TAG_RE = re.compile(r"<[^>]+>")
+_PERIOD_LABEL_RE = re.compile(r"^\s*(\d+)\s*\((.+)\)\s*$")
 
 
 class FantraxAPIError(RuntimeError):
@@ -304,89 +315,109 @@ class FantraxClient:
             ],
         )
 
-        # Build posId -> shortName lookup
-        position_map: dict[str, str] = {}
-        for pos_id, pos_obj in (league_info.get("positionMap") or {}).items():
-            if isinstance(pos_obj, dict):
-                short = str(pos_obj.get("shortName") or pos_obj.get("name") or pos_id).strip().upper()
-                position_map[str(pos_id)] = short
+        position_map = _build_fxpa_position_map(league_info)
+        status_map = _build_fxpa_status_map(status_ref)
+        period_labels = _parse_fxpa_period_labels(roster_info)
+        return _parse_fxpa_team_roster(
+            team_id=team_id,
+            team_name=team_name,
+            roster_info=roster_info,
+            position_map=position_map,
+            status_map=status_map,
+            period_labels=period_labels,
+            fallback_period=period,
+        )
 
-        # Build statusId -> RosterStatus lookup
-        status_map: dict[str, RosterStatus] = dict(_DEFAULT_STATUS_ID_MAP)
-        for status_id, status_obj in (status_ref.get("allObjs") or {}).items():
-            if isinstance(status_obj, dict) and status_obj.get("name"):
-                parsed_status = RosterStatus.from_raw(str(status_obj["name"]))
-                if parsed_status != RosterStatus.UNKNOWN:
-                    status_map[str(status_id)] = parsed_status
+    def get_multi_day_rosters(
+        self,
+        league_id: str,
+        team_id: str = "",
+        team_name: str = "",
+        *,
+        start_period: int | None = None,
+        days: int = 7,
+    ) -> list[TeamRoster]:
+        """Fetch a team's daily rosters for `days` consecutive scoring periods."""
+        days = max(1, days)
+        if self.uses_web_api:
+            teams = self.list_teams(league_id)
+            if not teams:
+                raise FantraxAPIError(f"No teams returned for league '{league_id}'.")
+            resolved_id, resolved_name = _resolve_team_choice(teams, league_id, team_id=team_id, team_name=team_name)
 
-        resolved_name = team_name
-        if not resolved_name:
-            teams_lookup = dict(_extract_fxpa_teams(roster_info))
-            resolved_name = teams_lookup.get(team_id, team_id)
+            first_args: dict[str, Any] = {"teamId": resolved_id, "view": "STATS"}
+            if start_period is not None:
+                first_args["period"] = start_period
 
-        displayed = roster_info.get("displayedSelections") or {}
-        resolved_period = _safe_int(displayed.get("displayedPeriod")) or period
+            league_info, status_ref, first_info = self._fxpa_request(
+                league_id,
+                [
+                    {"method": "getFantasyLeagueInfo"},
+                    {"method": "getRefObject", "data": {"type": "FantasyItemStatus"}},
+                    {"method": "getTeamRosterInfo", "data": first_args},
+                ],
+            )
+            position_map = _build_fxpa_position_map(league_info)
+            status_map = _build_fxpa_status_map(status_ref)
+            period_labels = _parse_fxpa_period_labels(first_info)
 
-        entries: list[RosterEntry] = []
-        for table in roster_info.get("tables") or []:
-            if not isinstance(table, dict):
-                continue
-            header_cells = (table.get("header") or {}).get("cells") or []
-            for row in table.get("rows") or []:
-                if not isinstance(row, dict):
-                    continue
-                scorer = row.get("scorer")
-                if not isinstance(scorer, dict):
-                    continue
+            first_roster = _parse_fxpa_team_roster(
+                team_id=resolved_id,
+                team_name=resolved_name,
+                roster_info=first_info,
+                position_map=position_map,
+                status_map=status_map,
+                period_labels=period_labels,
+                fallback_period=start_period,
+            )
+            rosters = [first_roster]
 
-                fantrax_fppg, fantrax_total_fpts, fantrax_gp = _extract_fxpa_row_fpts(header_cells, row.get("cells") or [])
+            base_period = first_roster.period
+            if base_period is None or days <= 1:
+                return rosters
 
-                pid = str(scorer.get("scorerId") or row.get("rowId") or "")
-                raw_name = str(scorer.get("name") or "")
-                name = format_display_name(raw_name) if raw_name else f"Unknown ({pid})"
-                nba_team = normalize_team_abbrev(scorer.get("teamShortName") or scorer.get("teamName"))
+            max_known_period = max(period_labels.keys()) if period_labels else (base_period + days - 1)
+            next_periods = [p for p in range(base_period + 1, base_period + days) if p <= max_known_period]
+            if not next_periods:
+                return rosters
 
-                pos_id = str(row.get("posId") or "")
-                slot_pos = position_map.get(pos_id, str(row.get("pos") or pos_id).strip().upper())
-
-                raw_pos_short = scorer.get("posShortNames") or scorer.get("posCode")
-                eligible = parse_positions(raw_pos_short)
-                if not eligible and isinstance(scorer.get("posIdsNoFlex"), list):
-                    eligible = tuple(position_map[str(p)] for p in scorer["posIdsNoFlex"] if str(p) in position_map)
-
-                status_id = str(row.get("statusId") or "")
-                if status_id in status_map:
-                    roster_status = status_map[status_id]
-                else:
-                    roster_status = RosterStatus.from_raw(row.get("status"))
-                if roster_status == RosterStatus.UNKNOWN:
-                    if slot_pos in {"RES", "BENCH", "BN"}:
-                        roster_status = RosterStatus.RESERVE
-                    elif slot_pos in {"IR", "IL", "INJ"}:
-                        roster_status = RosterStatus.INJURED_RESERVE
-                    else:
-                        roster_status = RosterStatus.ACTIVE
-
-                entries.append(
-                    RosterEntry(
-                        player_id=pid,
-                        name=name,
-                        nba_team=nba_team,
-                        slot_position=slot_pos,
-                        eligible_positions=eligible,
-                        roster_status=roster_status,
-                        fantrax_fppg=fantrax_fppg,
-                        fantrax_total_fpts=fantrax_total_fpts,
-                        fantrax_gp=fantrax_gp,
+            batch_methods = [
+                {"method": "getTeamRosterInfo", "data": {"teamId": resolved_id, "period": p, "view": "STATS"}} for p in next_periods
+            ]
+            responses = self._fxpa_request(league_id, batch_methods)
+            for p_num, r_info in zip(next_periods, responses):
+                rosters.append(
+                    _parse_fxpa_team_roster(
+                        team_id=resolved_id,
+                        team_name=resolved_name,
+                        roster_info=r_info,
+                        position_map=position_map,
+                        status_map=status_map,
+                        period_labels=period_labels,
+                        fallback_period=p_num,
                     )
                 )
+            return rosters
 
-        return TeamRoster(
+        # Official fxea API path
+        first_roster = self.find_team_roster(
+            league_id=league_id,
             team_id=team_id,
-            team_name=resolved_name,
-            period=resolved_period,
-            entries=entries,
+            team_name=team_name,
+            period=start_period,
         )
+        rosters = [first_roster]
+        if first_roster.period is None or days <= 1:
+            return rosters
+        for offset in range(1, days):
+            rosters.append(
+                self.find_team_roster(
+                    league_id=league_id,
+                    team_id=first_roster.team_id,
+                    period=first_roster.period + offset,
+                )
+            )
+        return rosters
 
     def find_team_roster(
         self,
@@ -458,29 +489,167 @@ def _resolve_team_choice(
     raise FantraxAPIError(f"Neither FANTRAX_TEAM_ID nor FANTRAX_TEAM_NAME is set. Available teams: {available}")
 
 
-def _extract_fxpa_row_fpts(
+def _build_fxpa_position_map(league_info: dict[str, Any]) -> dict[str, str]:
+    position_map: dict[str, str] = {}
+    for pos_id, pos_obj in (league_info.get("positionMap") or {}).items():
+        if isinstance(pos_obj, dict):
+            short = str(pos_obj.get("shortName") or pos_obj.get("name") or pos_id).strip().upper()
+            position_map[str(pos_id)] = short
+    return position_map
+
+
+def _build_fxpa_status_map(status_ref: dict[str, Any]) -> dict[str, RosterStatus]:
+    status_map: dict[str, RosterStatus] = dict(_DEFAULT_STATUS_ID_MAP)
+    for status_id, status_obj in (status_ref.get("allObjs") or {}).items():
+        if isinstance(status_obj, dict) and status_obj.get("name"):
+            parsed_status = RosterStatus.from_raw(str(status_obj["name"]))
+            if parsed_status != RosterStatus.UNKNOWN:
+                status_map[str(status_id)] = parsed_status
+    return status_map
+
+
+def _parse_fxpa_period_labels(roster_info: dict[str, Any]) -> dict[int, str]:
+    labels: dict[int, str] = {}
+    period_list = (roster_info.get("displayedLists") or {}).get("periodList") or []
+    for item in period_list:
+        match = _PERIOD_LABEL_RE.match(str(item))
+        if match:
+            labels[int(match.group(1))] = match.group(2).strip()
+    return labels
+
+
+def _extract_fxpa_injury_status(scorer: dict[str, Any]) -> str | None:
+    icons = scorer.get("icons") or []
+    if not isinstance(icons, list):
+        return None
+    # Prioritize Out/IR/Suspended over Day-To-Day if multiple icons exist
+    priority = ("30", "2", "6", "1")
+    seen_ids = {str(icon.get("typeId") or "") for icon in icons if isinstance(icon, dict)}
+    for icon_id in priority:
+        if icon_id in seen_ids:
+            return _FXPA_INJURY_ICON_MAP[icon_id]
+    return None
+
+
+def _parse_fxpa_team_roster(
+    *,
+    team_id: str,
+    team_name: str,
+    roster_info: dict[str, Any],
+    position_map: dict[str, str],
+    status_map: dict[str, RosterStatus],
+    period_labels: dict[int, str],
+    fallback_period: int | None,
+) -> TeamRoster:
+    resolved_name = team_name
+    if not resolved_name:
+        teams_lookup = dict(_extract_fxpa_teams(roster_info))
+        resolved_name = teams_lookup.get(team_id, team_id)
+
+    displayed = roster_info.get("displayedSelections") or {}
+    resolved_period = _safe_int(displayed.get("displayedPeriod")) or fallback_period
+    period_label = period_labels.get(resolved_period, "") if resolved_period is not None else ""
+
+    entries: list[RosterEntry] = []
+    empty_active_slots: list[str] = []
+    for table in roster_info.get("tables") or []:
+        if not isinstance(table, dict):
+            continue
+        header_cells = (table.get("header") or {}).get("cells") or []
+        for row in table.get("rows") or []:
+            if not isinstance(row, dict):
+                continue
+            pos_id = str(row.get("posId") or "")
+            slot_pos = position_map.get(pos_id, str(row.get("pos") or pos_id).strip().upper())
+            status_id = str(row.get("statusId") or "")
+            row_status = status_map.get(status_id, RosterStatus.from_raw(row.get("status")))
+
+            scorer = row.get("scorer")
+            if not isinstance(scorer, dict):
+                if row_status == RosterStatus.ACTIVE and slot_pos:
+                    empty_active_slots.append(slot_pos)
+                continue
+
+            fantrax_fppg, fantrax_total_fpts, fantrax_gp, opponent = _extract_fxpa_row_cells(header_cells, row.get("cells") or [])
+
+            pid = str(scorer.get("scorerId") or row.get("rowId") or "")
+            raw_name = str(scorer.get("name") or "")
+            name = format_display_name(raw_name) if raw_name else f"Unknown ({pid})"
+            nba_team = normalize_team_abbrev(scorer.get("teamShortName") or scorer.get("teamName"))
+
+            raw_pos_short = scorer.get("posShortNames") or scorer.get("posCode")
+            eligible = parse_positions(raw_pos_short)
+            if not eligible and isinstance(scorer.get("posIdsNoFlex"), list):
+                eligible = tuple(position_map[str(p)] for p in scorer["posIdsNoFlex"] if str(p) in position_map)
+
+            roster_status = row_status
+            if roster_status == RosterStatus.UNKNOWN:
+                if slot_pos in {"RES", "BENCH", "BN"}:
+                    roster_status = RosterStatus.RESERVE
+                elif slot_pos in {"IR", "IL", "INJ"}:
+                    roster_status = RosterStatus.INJURED_RESERVE
+                else:
+                    roster_status = RosterStatus.ACTIVE
+
+            has_game: bool | None = bool(opponent) if header_cells else None
+            fantrax_injury = _extract_fxpa_injury_status(scorer)
+
+            entries.append(
+                RosterEntry(
+                    player_id=pid,
+                    name=name,
+                    nba_team=nba_team,
+                    slot_position=slot_pos,
+                    eligible_positions=eligible,
+                    roster_status=roster_status,
+                    fantrax_fppg=fantrax_fppg,
+                    fantrax_total_fpts=fantrax_total_fpts,
+                    fantrax_gp=fantrax_gp,
+                    opponent=opponent,
+                    has_game=has_game,
+                    fantrax_injury_status=fantrax_injury,
+                )
+            )
+
+    return TeamRoster(
+        team_id=team_id,
+        team_name=resolved_name,
+        period=resolved_period,
+        period_label=period_label,
+        entries=entries,
+        empty_active_slots=tuple(empty_active_slots),
+    )
+
+
+def _extract_fxpa_row_cells(
     header_cells: list[dict[str, Any]],
     row_cells: list[dict[str, Any]],
-) -> tuple[float | None, float | None, int | None]:
-    """Extract (fantrax_fppg, fantrax_total_fpts, fantrax_gp) from a Fantrax roster row."""
+) -> tuple[float | None, float | None, int | None, str]:
+    """Extract (fantrax_fppg, fantrax_total_fpts, fantrax_gp, opponent) from a Fantrax roster row."""
     fppg: float | None = None
     total_fpts: float | None = None
     games_played: int | None = None
+    opponent = ""
     for header, cell in zip(header_cells, row_cells):
         if not isinstance(header, dict) or not isinstance(cell, dict):
             continue
-        content = str(cell.get("content") or "").replace(",", "").strip()
-        if not content or content in {"-", "N/A"}:
-            continue
+        raw_content = str(cell.get("content") or "").strip()
         sort_key = str(header.get("sortKey") or "").upper()
         short_name = str(header.get("shortName") or "").upper()
+        if short_name == "OPP":
+            cleaned = _HTML_TAG_RE.sub(" ", raw_content)
+            opponent = " ".join(cleaned.split())
+            continue
+        content = raw_content.replace(",", "").strip()
+        if not content or content in {"-", "N/A"}:
+            continue
         if sort_key == "FPTS_PER_GAME" or short_name == "FP/G":
             fppg = _safe_float(content)
         elif sort_key == "SCORE" or short_name == "FPTS":
             total_fpts = _safe_float(content)
         elif short_name == "GP":
             games_played = _safe_int(content)
-    return fppg, total_fpts, games_played
+    return fppg, total_fpts, games_played, opponent
 
 
 def _safe_int(value: Any) -> int | None:

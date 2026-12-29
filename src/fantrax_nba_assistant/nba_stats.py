@@ -236,6 +236,29 @@ class NBAStatsClient:
             )
         return stats_map
 
+    def get_daily_playing_teams(
+        self,
+        start_date: date | None = None,
+        days: int = 7,
+    ) -> list[set[str]]:
+        """Return a list of sets of NBA team abbreviations playing on each day."""
+        start_date = start_date or date.today()
+        daily: list[set[str]] = []
+
+        for offset in range(days):
+            day = start_date + timedelta(days=offset)
+            day_str = day.strftime("%Y%m%d")
+            resp = self.session.get(
+                ESPN_SCOREBOARD_URL,
+                params={"dates": day_str},
+                timeout=self.timeout,
+            )
+            resp.raise_for_status()
+            payload = resp.json()
+            daily.append(set(self.extract_teams_from_scoreboard(payload)))
+
+        return daily
+
     def get_upcoming_game_counts(
         self,
         start_date: date | None = None,

@@ -13,10 +13,29 @@ def _sample_roster() -> TeamRoster:
     return TeamRoster(
         team_id="team1",
         team_name="Bucket Getters",
-        period=9,
+        period=70,
+        period_label="Mon Dec 28",
         entries=[
-            RosterEntry("p1", "Luka Doncic", "DAL", "PG", ("PG", "SG"), RosterStatus.ACTIVE),
-            RosterEntry("p2", "Jalen Brunson", "NYK", "BENCH", ("PG",), RosterStatus.RESERVE),
+            RosterEntry(
+                "p1",
+                "Luka Doncic",
+                "DAL",
+                "PG",
+                ("PG", "SG"),
+                RosterStatus.ACTIVE,
+                opponent="@LAL Mon 10:00PM",
+                has_game=True,
+            ),
+            RosterEntry(
+                "p2",
+                "Jalen Brunson",
+                "NYK",
+                "BENCH",
+                ("PG",),
+                RosterStatus.RESERVE,
+                opponent="@BOS Mon 7:30PM",
+                has_game=True,
+            ),
         ],
     )
 
@@ -29,14 +48,13 @@ def test_cli_lineup_check_dry_run(tmp_path: Path, capsys):
     )
 
     mock_fantrax = MagicMock()
-    mock_fantrax.find_team_roster.return_value = _sample_roster()
+    mock_fantrax.get_multi_day_rosters.return_value = [_sample_roster()]
 
     mock_nba = MagicMock()
     mock_nba.get_recent_player_stats.return_value = {
-        "luka doncic": PlayerStats("Luka Doncic", "DAL", 14, pts=30, reb=9, ast=9),
-        "jalen brunson": PlayerStats("Jalen Brunson", "NYK", 14, pts=28, reb=3, ast=7),
+        "luka doncic": PlayerStats("Luka Doncic", "DAL", 14, recent_fppg=55.0),
+        "jalen brunson": PlayerStats("Jalen Brunson", "NYK", 14, recent_fppg=42.0),
     }
-    mock_nba.get_upcoming_game_counts.return_value = {"DAL": 3, "NYK": 4}
 
     mock_injuries = MagicMock()
     mock_injuries.get_nba_injuries.return_value = {
@@ -53,8 +71,8 @@ def test_cli_lineup_check_dry_run(tmp_path: Path, capsys):
     assert rc == 0
     out = capsys.readouterr().out
     assert "Bucket Getters" in out
-    assert "INJURED STARTERS:" in out
-    assert "START Jalen Brunson" in out
+    assert "Mon Dec 28 (P70):" in out
+    assert "[INJURED] Start Jalen Brunson" in out
 
 
 def test_cli_doctor_lists_teams(tmp_path: Path, capsys):
