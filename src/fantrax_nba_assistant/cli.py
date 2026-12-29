@@ -13,7 +13,7 @@ from fantrax_nba_assistant.injuries import InjuryClient
 from fantrax_nba_assistant.nba_stats import NBAStatsClient, build_volatility_summary, score_game_logs, summarize_player_game_logs
 from fantrax_nba_assistant.normalize import normalize_player_name
 from fantrax_nba_assistant.notifier import NotificationError, build_notifier
-from fantrax_nba_assistant.state import InjuryStateStore, format_injury_alert
+from fantrax_nba_assistant.state import AuthAlertState, InjuryStateStore, format_injury_alert
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -154,6 +154,29 @@ def cmd_doctor(cfg: AppConfig, fantrax: FantraxClient) -> int:
     return 0
 
 
+def _auth_state_for(cfg: AppConfig) -> AuthAlertState:
+    """Place auth alert state alongside the configured injury state file."""
+    return AuthAlertState(cfg.injury_state_path.parent / "auth_alert_state.json")
+
+
+def _notify_auth_failure(cfg: AppConfig, exc: FantraxAuthError, *, dry_run: bool) -> None:
+    """Send a one-time text alert when the Fantrax session/cookie expires."""
+    auth_state = _auth_state_for(cfg)
+    if auth_state.has_alerted():
+        return
+    message = (
+        "Fantrax NBA Assistant Alert: Fantrax authentication failed "
+        f"({exc}). Refresh FANTRAX_COOKIE (or FANTRAX_API_KEY) in .env to resume alerts."
+    )
+    try:
+        notifier = build_notifier(cfg.notifications, dry_run=dry_run)
+        notifier.send(message)
+        if not dry_run:
+            auth_state.mark_alerted(str(exc))
+    except NotificationError as notify_exc:
+        print(f"Warning: could not send auth-expiry alert: {notify_exc}", file=sys.stderr)
+
+
 def cmd_lineup_check(
     cfg: AppConfig,
     fantrax: FantraxClient,
@@ -172,6 +195,8 @@ def cmd_lineup_check(
         team_name=cfg.team_name,
         period=period,
     )
+    if not dry_run:
+        _auth_state_for(cfg).clear()
 
     season = cfg.analysis.resolved_season()
     stats_by_name = nba_stats.get_recent_player_stats(
@@ -217,6 +242,8 @@ def cmd_injury_check(
         team_id=cfg.team_id,
         team_name=cfg.team_name,
     )
+    if not dry_run:
+        _auth_state_for(cfg).clear()
     injuries = injuries_client.get_nba_injuries()
     store = InjuryStateStore(cfg.injury_state_path)
     changes = store.detect_changes(
@@ -368,6 +395,11 @@ def main(argv: list[str] | None = None) -> int:
             )
             return rc1 or rc2
 
+    except FantraxAuthError as exc:
+        if args.command in {"lineup-check", "injury-check", "run-all"}:
+            _notify_auth_failure(cfg, exc, dry_run=bool(getattr(args, "dry_run", False)))
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
     except (ValueError, FantraxAPIError, NotificationError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1

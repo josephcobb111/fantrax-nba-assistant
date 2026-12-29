@@ -112,3 +112,32 @@ def format_injury_alert(team_name: str, changes: list[InjuryChange]) -> str:
             line += f"\n  {snippet}"
         lines.append(line)
     return "\n".join(lines)
+
+
+class AuthAlertState:
+    """Deduplicates auth-expiry notifications so an expired cookie alerts once until recovered."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+
+    def has_alerted(self) -> bool:
+        """Return True if an auth-expiry alert was already sent since the last successful run."""
+        if not self.path.exists():
+            return False
+        try:
+            with self.path.open("r", encoding="utf-8") as file_handle:
+                data = json.load(file_handle)
+            return bool(isinstance(data, dict) and data.get("alerted"))
+        except (OSError, ValueError):
+            return False
+
+    def mark_alerted(self, reason: str) -> None:
+        """Record that an auth-expiry alert has been sent."""
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with self.path.open("w", encoding="utf-8") as file_handle:
+            json.dump({"alerted": True, "reason": reason}, file_handle, indent=2)
+
+    def clear(self) -> None:
+        """Clear the auth-expiry alert flag after a successful Fantrax call."""
+        if self.path.exists():
+            self.path.unlink()
