@@ -324,3 +324,41 @@ def test_evaluate_1_for_2_suggests_drop_candidates():
     assert assessment.adjusted_season_delta == round((36.16 + 34.11) - 39.78 - 21.0, 2)
     report = format_trade_report(assessment)
     assert "SUGGESTED DROP CANDIDATES (1 slot needed):" in report
+
+
+def test_counters_never_downgrade_already_favorable_trade():
+    stats = _sample_stats()
+    stats["weak partner player"] = PlayerStats(
+        "Weak Partner Player",
+        "IND",
+        14,
+        season_games_played=25,
+        season_fppg=20.0,
+        recent_fppg=18.0,
+    )
+    stats["waiver gem"] = PlayerStats(
+        "Waiver Gem",
+        "ORL",
+        14,
+        season_games_played=28,
+        season_fppg=30.0,
+        recent_fppg=30.0,
+    )
+    rosters = _sample_rosters()
+    rosters["my_team"].entries.append(RosterEntry("p9", "Bench C", "CHI", "C", ("C",), RosterStatus.ACTIVE))
+    stats["bench c"] = PlayerStats("Bench C", "CHI", 14, season_games_played=25, season_fppg=15.0, recent_fppg=15.0)
+    rosters["david"].entries.append(RosterEntry("p10", "Weak Partner Player", "IND", "F", ("F",), RosterStatus.RESERVE))
+
+    assessment = evaluate_trade(
+        give_queries=["Harden", "Harper", "Bench C"],
+        get_queries=["Shai Gilgeous-Alexander", "Amen Thompson"],
+        stats_by_name=stats,
+        injuries_by_name={},
+        rosters=rosters,
+        my_team_id="my_team",
+        include_counters=True,
+    )
+
+    assert assessment.verdict == "STRONG ACCEPT"
+    # Must NOT suggest downgrading Amen Thompson to Weak Partner Player
+    assert assessment.counters == []

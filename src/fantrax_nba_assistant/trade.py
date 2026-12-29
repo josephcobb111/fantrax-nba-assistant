@@ -452,7 +452,7 @@ def evaluate_trade(
     partner_name = partner_roster.team_name if partner_roster else ""
 
     counters: list[CounterOfferSuggestion] = []
-    if include_counters and partner_roster is not None:
+    if include_counters and partner_roster is not None and blended_delta < 6.0:
         counters = suggest_counters(
             give_players=give_players,
             get_players=get_players,
@@ -461,6 +461,7 @@ def evaluate_trade(
             injuries_by_name=injuries_by_name,
             roster_lookup=roster_lookup,
             replacement_fppg=rep_fppg,
+            current_blended_delta=blended_delta,
             player_positions_by_name=player_positions_by_name,
         )
 
@@ -571,10 +572,11 @@ def suggest_counters(
     injuries_by_name: dict[str, InjuryReport],
     roster_lookup: dict[str, tuple[RosterEntry, TeamRoster]],
     replacement_fppg: float,
+    current_blended_delta: float = 0.0,
     player_positions_by_name: dict[str, tuple[str, ...]] | None = None,
     max_suggestions: int = 3,
 ) -> list[CounterOfferSuggestion]:
-    """Scan the trade partner's roster for fairer 2-for-2, 3-for-2, or 2-for-1 counter-offers."""
+    """Scan the trade partner's roster for realistic counters that strictly improve your side."""
     partner_profiles: list[TradePlayerProfile] = []
     for entry in partner_roster.entries:
         if entry.roster_status == RosterStatus.INJURED_RESERVE:
@@ -592,6 +594,10 @@ def suggest_counters(
     give_season = sum(p.season_fppg for p in give_players)
     give_recent = sum(p.recent_fppg for p in give_players)
     give_names = tuple(p.name for p in give_players)
+
+    # Never suggest a counter worse than the current proposal or worse than break-even
+    min_acceptable = max(0.0, current_blended_delta + 1.0)
+    max_realistic = max(10.0, current_blended_delta + 8.0)
 
     candidates: list[tuple[float, CounterOfferSuggestion]] = []
     seen_sets: set[frozenset[str]] = {frozenset(p.name for p in get_players)}
@@ -613,8 +619,8 @@ def suggest_counters(
             adj_s = s_delta + slot_diff * replacement_fppg
             adj_r = r_delta + slot_diff * replacement_fppg
             blended = round(0.5 * adj_s + 0.5 * adj_r, 2)
-            if -1.5 <= blended <= 8.0:
-                score = abs(blended - 2.0)
+            if min_acceptable <= blended <= max_realistic:
+                score = abs(blended - 3.0)
                 candidates.append(
                     (
                         score,
@@ -625,7 +631,7 @@ def suggest_counters(
                             recent_delta=r_delta,
                             adjusted_delta=blended,
                             summary=(
-                                f"Swap out weakest piece for {alt.name} "
+                                f"Upgrade weakest piece to {alt.name} "
                                 f"({alt.season_fppg:.1f} season / {alt.recent_fppg:.1f} L14, "
                                 f"pos {'/'.join(alt.positions) or '?'})"
                             ),
@@ -645,8 +651,8 @@ def suggest_counters(
             adj_s = round(s_delta + replacement_fppg, 2)
             adj_r = round(r_delta + replacement_fppg, 2)
             blended_adj = round(0.5 * adj_s + 0.5 * adj_r, 2)
-            if -2.0 <= blended_adj <= 8.0 and star.blended_fppg >= max(p.blended_fppg for p in give_players) - 1.0:
-                score = abs(blended_adj - 2.0)
+            if min_acceptable <= blended_adj <= max_realistic and star.blended_fppg >= max(p.blended_fppg for p in give_players) - 1.0:
+                score = abs(blended_adj - 3.0)
                 candidates.append(
                     (
                         score,
