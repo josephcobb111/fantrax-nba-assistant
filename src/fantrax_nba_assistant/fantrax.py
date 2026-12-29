@@ -331,12 +331,15 @@ class FantraxClient:
         for table in roster_info.get("tables") or []:
             if not isinstance(table, dict):
                 continue
+            header_cells = (table.get("header") or {}).get("cells") or []
             for row in table.get("rows") or []:
                 if not isinstance(row, dict):
                     continue
                 scorer = row.get("scorer")
                 if not isinstance(scorer, dict):
                     continue
+
+                fantrax_fppg, fantrax_total_fpts, fantrax_gp = _extract_fxpa_row_fpts(header_cells, row.get("cells") or [])
 
                 pid = str(scorer.get("scorerId") or row.get("rowId") or "")
                 raw_name = str(scorer.get("name") or "")
@@ -372,6 +375,9 @@ class FantraxClient:
                         slot_position=slot_pos,
                         eligible_positions=eligible,
                         roster_status=roster_status,
+                        fantrax_fppg=fantrax_fppg,
+                        fantrax_total_fpts=fantrax_total_fpts,
+                        fantrax_gp=fantrax_gp,
                     )
                 )
 
@@ -450,6 +456,31 @@ def _resolve_team_choice(
         raise FantraxAPIError(f"Team name '{team_name}' not found. Available teams: {available}")
 
     raise FantraxAPIError(f"Neither FANTRAX_TEAM_ID nor FANTRAX_TEAM_NAME is set. Available teams: {available}")
+
+
+def _extract_fxpa_row_fpts(
+    header_cells: list[dict[str, Any]],
+    row_cells: list[dict[str, Any]],
+) -> tuple[float | None, float | None, int | None]:
+    """Extract (fantrax_fppg, fantrax_total_fpts, fantrax_gp) from a Fantrax roster row."""
+    fppg: float | None = None
+    total_fpts: float | None = None
+    games_played: int | None = None
+    for header, cell in zip(header_cells, row_cells):
+        if not isinstance(header, dict) or not isinstance(cell, dict):
+            continue
+        content = str(cell.get("content") or "").replace(",", "").strip()
+        if not content or content in {"-", "N/A"}:
+            continue
+        sort_key = str(header.get("sortKey") or "").upper()
+        short_name = str(header.get("shortName") or "").upper()
+        if sort_key == "FPTS_PER_GAME" or short_name == "FP/G":
+            fppg = _safe_float(content)
+        elif sort_key == "SCORE" or short_name == "FPTS":
+            total_fpts = _safe_float(content)
+        elif short_name == "GP":
+            games_played = _safe_int(content)
+    return fppg, total_fpts, games_played
 
 
 def _safe_int(value: Any) -> int | None:

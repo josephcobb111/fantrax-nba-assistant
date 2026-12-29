@@ -6,11 +6,12 @@ import argparse
 import sys
 from pathlib import Path
 
-from fantrax_nba_assistant.analyzer import analyze_lineup, format_lineup_report
+from fantrax_nba_assistant.analyzer import analyze_lineup, format_lineup_report, format_validation_report, validate_scoring
 from fantrax_nba_assistant.config import AppConfig, load_config
 from fantrax_nba_assistant.fantrax import FantraxAPIError, FantraxAuthError, FantraxClient
 from fantrax_nba_assistant.injuries import InjuryClient
-from fantrax_nba_assistant.nba_stats import NBAStatsClient
+from fantrax_nba_assistant.nba_stats import NBAStatsClient, build_volatility_summary, score_game_logs, summarize_player_game_logs
+from fantrax_nba_assistant.normalize import normalize_player_name
 from fantrax_nba_assistant.notifier import NotificationError, build_notifier
 from fantrax_nba_assistant.state import InjuryStateStore, format_injury_alert
 
@@ -60,6 +61,28 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="On initial run, alert on all injured rostered players (not only active starters)",
     )
+
+    # validate-scoring
+    p_val = subparsers.add_parser(
+        "validate-scoring",
+        help="Dual-validate manual NBA game-log scoring against Fantrax reported FP/G",
+    )
+    p_val.add_argument(
+        "--tolerance",
+        type=float,
+        default=None,
+        help="Acceptable |manual - fantrax| FP/G tolerance (default from config.yaml)",
+    )
+
+    # volatility
+    p_vol = subparsers.add_parser(
+        "volatility",
+        help="Compute NBA fantasy points floor/ceiling/volatility summary from season game logs",
+    )
+    p_vol.add_argument("--min-games", type=int, default=10, help="Minimum games played (default: 10)")
+    p_vol.add_argument("--top", type=int, default=25, help="Number of top players to print (default: 25)")
+    p_vol.add_argument("--roster-only", action="store_true", help="Filter summary to players on your Fantrax roster")
+    p_vol.add_argument("--output", type=Path, default=None, help="Optional CSV output path")
 
     # run-all
     p_all = subparsers.add_parser(
@@ -154,6 +177,7 @@ def cmd_lineup_check(
     stats_by_name = nba_stats.get_recent_player_stats(
         season=season,
         last_n_games=cfg.analysis.lookback_games,
+        scoring=cfg.scoring,
     )
     upcoming_games = nba_stats.get_upcoming_game_counts(
         days=cfg.analysis.schedule_window_days,
@@ -212,6 +236,67 @@ def cmd_injury_check(
     return 0
 
 
+def cmd_validate_scoring(
+    cfg: AppConfig,
+    fantrax: FantraxClient,
+    nba_stats: NBAStatsClient,
+    *,
+    tolerance: float | None = None,
+) -> int:
+    """Compare manual LeagueGameLog season FP/G against Fantrax's reported FP/G."""
+    league_id = _require_league_id(cfg)
+    roster = fantrax.find_team_roster(
+        league_id=league_id,
+        team_id=cfg.team_id,
+        team_name=cfg.team_name,
+    )
+    season = cfg.analysis.resolved_season()
+    logs = nba_stats.get_season_game_logs(season=season)
+    scored = score_game_logs(logs, cfg.scoring)
+    stats_by_name = summarize_player_game_logs(scored, lookback_games=cfg.analysis.lookback_games)
+
+    tol = tolerance if tolerance is not None else cfg.analysis.validation_tolerance_fppg
+    rows = validate_scoring(roster=roster, stats_by_name=stats_by_name, tolerance_fppg=tol)
+    print(format_validation_report(roster.team_name, rows, tolerance_fppg=tol))
+    return 0
+
+
+def cmd_volatility(
+    cfg: AppConfig,
+    fantrax: FantraxClient,
+    nba_stats: NBAStatsClient,
+    *,
+    min_games: int = 10,
+    top: int = 25,
+    roster_only: bool = False,
+    output: Path | None = None,
+) -> int:
+    """Generate and display/export custom fantasy points volatility analytics."""
+    season = cfg.analysis.resolved_season()
+    logs = nba_stats.get_season_game_logs(season=season)
+    scored = score_game_logs(logs, cfg.scoring)
+    summary = build_volatility_summary(scored, min_games=1 if roster_only else min_games)
+
+    if roster_only:
+        league_id = _require_league_id(cfg)
+        roster = fantrax.find_team_roster(
+            league_id=league_id,
+            team_id=cfg.team_id,
+            team_name=cfg.team_name,
+        )
+        roster_keys = {normalize_player_name(e.name) for e in roster.entries}
+        mask = summary.index.map(lambda n: normalize_player_name(str(n)) in roster_keys)
+        summary = summary[mask]
+
+    if output is not None:
+        output.parent.mkdir(parents=True, exist_ok=True)
+        summary.to_csv(output)
+        print(f"Saved volatility summary ({len(summary)} players) to {output}")
+
+    print(summary.head(top).to_string())
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     """CLI entry point for the `fantrax-nba` command."""
     parser = build_parser()
@@ -240,6 +325,20 @@ def main(argv: list[str] | None = None) -> int:
             )
 
         nba_stats = NBAStatsClient()
+        if args.command == "validate-scoring":
+            return cmd_validate_scoring(cfg, fantrax, nba_stats, tolerance=args.tolerance)
+
+        if args.command == "volatility":
+            return cmd_volatility(
+                cfg,
+                fantrax,
+                nba_stats,
+                min_games=args.min_games,
+                top=args.top,
+                roster_only=args.roster_only,
+                output=args.output,
+            )
+
         if args.command == "lineup-check":
             return cmd_lineup_check(
                 cfg,

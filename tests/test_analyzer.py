@@ -2,7 +2,14 @@
 
 from __future__ import annotations
 
-from fantrax_nba_assistant.analyzer import analyze_lineup, calculate_fantasy_ppg, can_fill_slot, format_lineup_report
+from fantrax_nba_assistant.analyzer import (
+    analyze_lineup,
+    calculate_fantasy_ppg,
+    can_fill_slot,
+    format_lineup_report,
+    format_validation_report,
+    validate_scoring,
+)
 from fantrax_nba_assistant.config import DEFAULT_SCORING, AnalysisConfig
 from fantrax_nba_assistant.models import InjuryReport, PlayerStats, RosterEntry, RosterStatus, TeamRoster
 
@@ -14,14 +21,60 @@ def test_calculate_fantasy_ppg():
         games_played=14,
         pts=28.0,
         reb=12.0,
+        oreb=3.0,
         ast=9.0,
         stl=1.5,
         blk=0.8,
         tov=3.0,
         fg3m=1.6,
+        fgm=11.0,
+        fga=19.0,
+        ftm=4.4,
     )
-    # 28*1 + 12*1.2 + 9*1.5 + 1.5*3 + 0.8*3 - 3*1 + 1.6*0.5 = 28 + 14.4 + 13.5 + 4.5 + 2.4 - 3 + 0.8 = 60.6
-    assert round(calculate_fantasy_ppg(stats, DEFAULT_SCORING), 2) == 60.6
+    expected = (
+        28.0 * 0.66
+        + 12.0 * 1.0
+        + 3.0 * 1.0
+        + 9.0 * 2.0
+        + 1.5 * 5.0
+        + 0.8 * 4.0
+        - 3.0 * 2.0
+        + 1.6 * 2.0
+        + 11.0 * 2.0
+        - 19.0 * 1.0
+        + 4.4 * 0.75
+    )
+    assert round(calculate_fantasy_ppg(stats, DEFAULT_SCORING), 2) == round(expected, 2)
+
+
+def test_validate_scoring_matches_and_flags():
+    roster = TeamRoster(
+        team_id="t1",
+        team_name="Hoops",
+        period=70,
+        entries=[
+            RosterEntry("p1", "Dyson Daniels", "ATL", "G", ("PG", "SG"), RosterStatus.ACTIVE, fantrax_fppg=44.61, fantrax_gp=31),
+            RosterEntry("p2", "Karl-Anthony Towns", "NYK", "C", ("C",), RosterStatus.ACTIVE, fantrax_fppg=52.27, fantrax_gp=30),
+            RosterEntry("p3", "Bad Weight", "LAL", "F", ("SF",), RosterStatus.ACTIVE, fantrax_fppg=30.00, fantrax_gp=20),
+        ],
+    )
+    stats = {
+        "dyson daniels": PlayerStats("Dyson Daniels", "ATL", 14, season_games_played=31, season_fppg=44.61),
+        "karl anthony towns": PlayerStats("Karl-Anthony Towns", "NYK", 14, season_games_played=30, season_fppg=52.47),
+        "bad weight": PlayerStats("Bad Weight", "LAL", 14, season_games_played=20, season_fppg=25.00),
+    }
+
+    rows = validate_scoring(roster, stats, tolerance_fppg=0.5)
+    assert rows[0].diff_fppg == 0.0
+    assert rows[0].within_tolerance
+    assert rows[1].diff_fppg == 0.2
+    assert rows[1].within_tolerance
+    assert "TF/FF/EJ" in rows[1].note
+    assert not rows[2].within_tolerance
+
+    report = format_validation_report("Hoops", rows, tolerance_fppg=0.5)
+    assert "Dual Scoring Validation: Hoops" in report
+    assert "Flagged: 1" in report
 
 
 def test_position_compatibility():

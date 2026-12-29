@@ -62,6 +62,9 @@ class RosterEntry:
     eligible_positions: tuple[str, ...]
     roster_status: RosterStatus
     salary: float | None = None
+    fantrax_fppg: float | None = None
+    fantrax_total_fpts: float | None = None
+    fantrax_gp: int | None = None
 
 
 @dataclass(frozen=True)
@@ -76,13 +79,14 @@ class TeamRoster:
 
 @dataclass(frozen=True)
 class PlayerStats:
-    """Recent per-game NBA box-score averages for a player."""
+    """NBA per-game box-score averages and computed fantasy scoring metrics."""
 
     player_name: str
     nba_team: str
     games_played: int
     pts: float = 0.0
     reb: float = 0.0
+    oreb: float = 0.0
     ast: float = 0.0
     stl: float = 0.0
     blk: float = 0.0
@@ -92,6 +96,30 @@ class PlayerStats:
     fga: float = 0.0
     ftm: float = 0.0
     fta: float = 0.0
+    season_games_played: int | None = None
+    season_fppg: float | None = None
+    recent_fppg: float | None = None
+    std_fpts: float | None = None
+    p10_fpts: float | None = None
+    p90_fpts: float | None = None
+    avg_min: float | None = None
+    mean_fpm: float | None = None
+    cv_fpts_pct: float | None = None
+
+
+@dataclass(frozen=True)
+class ScoringValidationRow:
+    """Comparison of manual game-log fantasy PPG against Fantrax's reported FP/G."""
+
+    player_name: str
+    nba_team: str
+    fantrax_gp: int | None
+    manual_gp: int | None
+    fantrax_fppg: float | None
+    manual_fppg: float | None
+    diff_fppg: float | None
+    within_tolerance: bool
+    note: str = ""
 
 
 @dataclass(frozen=True)

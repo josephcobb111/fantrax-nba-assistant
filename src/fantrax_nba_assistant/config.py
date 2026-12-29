@@ -11,17 +11,32 @@ import yaml
 from dotenv import load_dotenv
 
 DEFAULT_SCORING: dict[str, float] = {
-    "PTS": 1.0,
-    "REB": 1.2,
-    "AST": 1.5,
-    "STL": 3.0,
-    "BLK": 3.0,
-    "TOV": -1.0,
-    "FG3M": 0.5,
-    "FGM": 0.0,
-    "FGA": 0.0,
-    "FTM": 0.0,
+    "PTS": 0.66,
+    "REB": 1.0,
+    "OREB": 1.0,
+    "AST": 2.0,
+    "STL": 5.0,
+    "BLK": 4.0,
+    "TOV": -2.0,
+    "FG3M": 2.0,
+    "FGM": 2.0,
+    "FGA": -1.0,
+    "FTM": 0.75,
     "FTA": 0.0,
+    "2DO": 4.0,
+    "3D": 5.0,
+    "4D": 10.0,
+    "TF": -2.0,
+    "FF": -2.0,
+    "EJ": -3.0,
+}
+
+# Accept common Fantrax short aliases in config.yaml (e.g. ST -> STL, TO -> TOV, 3PTM -> FG3M)
+SCORING_KEY_ALIASES: dict[str, str] = {
+    "ST": "STL",
+    "TO": "TOV",
+    "3PTM": "FG3M",
+    "3PM": "FG3M",
 }
 
 
@@ -42,6 +57,7 @@ class AnalysisConfig:
     schedule_window_days: int = 7
     min_bench_upgrade_points: float = 10.0
     high_scorer_fppg_threshold: float = 30.0
+    validation_tolerance_fppg: float = 0.5
     nba_season: str = ""
 
     def resolved_season(self, today: date | None = None) -> str:
@@ -101,7 +117,8 @@ def load_config(
 
     scoring = dict(DEFAULT_SCORING)
     for key, value in (yaml_data.get("scoring") or {}).items():
-        scoring[str(key).upper()] = float(value)
+        canonical = SCORING_KEY_ALIASES.get(str(key).upper(), str(key).upper())
+        scoring[canonical] = float(value)
 
     analysis_raw = yaml_data.get("analysis") or {}
     analysis = AnalysisConfig(
@@ -109,6 +126,7 @@ def load_config(
         schedule_window_days=int(analysis_raw.get("schedule_window_days", 7)),
         min_bench_upgrade_points=float(analysis_raw.get("min_bench_upgrade_points", 10.0)),
         high_scorer_fppg_threshold=float(analysis_raw.get("high_scorer_fppg_threshold", 30.0)),
+        validation_tolerance_fppg=float(analysis_raw.get("validation_tolerance_fppg", 0.5)),
         nba_season=str(analysis_raw.get("nba_season", "") or ""),
     )
 

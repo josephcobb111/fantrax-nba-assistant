@@ -2,18 +2,27 @@
 # Copy this file to `config.yaml` and adjust scoring weights to match your league.
 
 scoring:
-  # Standard NBA Points League weights (edit to match Fantrax -> League Setup -> Scoring)
-  PTS: 1.0
-  REB: 1.2
-  AST: 1.5
-  STL: 3.0
-  BLK: 3.0
-  TOV: -1.0
-  FG3M: 0.5
-  FGM: 0.0
-  FGA: 0.0
-  FTM: 0.0
+  # Box-score weights (edit to match Fantrax -> League Setup -> Scoring)
+  PTS: 0.66
+  REB: 1.0
+  OREB: 1.0
+  AST: 2.0
+  STL: 5.0
+  BLK: 4.0
+  TOV: -2.0
+  FG3M: 2.0
+  FGM: 2.0
+  FGA: -1.0
+  FTM: 0.75
   FTA: 0.0
+  # Mutually exclusive per-game milestone bonuses
+  "2DO": 4.0
+  "3D": 5.0
+  "4D": 10.0
+  # Foul/ejection penalties (tracked by Fantrax; not included in NBA LeagueGameLog)
+  TF: -2.0
+  FF: -2.0
+  EJ: -3.0
 
 analysis:
   # Number of recent NBA games used to compute a player's recent fantasy PPG
@@ -25,6 +34,8 @@ analysis:
   min_bench_upgrade_points: 10.0
   # Also alert if a healthy player on your bench averages at least this many FPTS/game
   high_scorer_fppg_threshold: 30.0
+  # Maximum acceptable |manual FP/G - Fantrax FP/G| delta during dual scoring validation
+  validation_tolerance_fppg: 0.5
   # Season string for nba_api (leave blank to auto-detect current NBA season, e.g. "2026-27")
   nba_season: ""
 

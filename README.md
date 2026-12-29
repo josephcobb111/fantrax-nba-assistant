@@ -52,11 +52,14 @@ fantrax-nba doctor
 ### Usage
 
 ```bash
-fantrax-nba doctor                   # Check Fantrax access and list teams
-fantrax-nba lineup-check --dry-run   # Preview weekly lineup scan in terminal
-fantrax-nba lineup-check             # Scan lineup and send alert if needed
-fantrax-nba injury-check             # Alert on new NBA injury status changes
-fantrax-nba run-all                  # Run both lineup and injury checks
+fantrax-nba doctor                            # Check Fantrax access and list teams
+fantrax-nba validate-scoring                  # Dual-validate manual game-log FP/G vs Fantrax FP/G
+fantrax-nba volatility --roster-only          # Floor/ceiling/volatility summary for your roster
+fantrax-nba volatility --output summary.csv   # Export league-wide NBA volatility table to CSV
+fantrax-nba lineup-check --dry-run            # Preview weekly lineup scan in terminal
+fantrax-nba lineup-check                      # Scan lineup and send alert if needed
+fantrax-nba injury-check                      # Alert on new NBA injury status changes
+fantrax-nba run-all                           # Run both lineup and injury checks
 ```
 
 ### Automate Weekly on macOS (`launchd`)

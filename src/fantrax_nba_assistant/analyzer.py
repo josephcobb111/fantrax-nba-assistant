@@ -9,6 +9,7 @@ from fantrax_nba_assistant.models import (
     PlayerEvaluation,
     PlayerStats,
     RosterStatus,
+    ScoringValidationRow,
     SwapRecommendation,
     TeamRoster,
 )
@@ -33,10 +34,13 @@ ANY_POSITION_SLOTS: set[str] = {"UTIL", "UT", "UTL", "FLX", "FLEX", "ANY", "ACTI
 
 
 def calculate_fantasy_ppg(stats: PlayerStats, scoring: dict[str, float]) -> float:
-    """Compute fantasy points per game from per-game NBA averages and league weights."""
+    """Compute fantasy points per game from game-log recent_fppg or per-game box averages."""
+    if stats.recent_fppg is not None:
+        return stats.recent_fppg
     return (
         stats.pts * scoring.get("PTS", 0.0)
         + stats.reb * scoring.get("REB", 0.0)
+        + stats.oreb * scoring.get("OREB", 0.0)
         + stats.ast * scoring.get("AST", 0.0)
         + stats.stl * scoring.get("STL", 0.0)
         + stats.blk * scoring.get("BLK", 0.0)
@@ -76,8 +80,15 @@ def evaluate_roster(
         stats = stats_by_name.get(name_key)
         injury = injuries_by_name.get(name_key)
 
-        fppg = round(calculate_fantasy_ppg(stats, scoring), 2) if stats else 0.0
-        games_sample = stats.games_played if stats else 0
+        if stats is not None:
+            fppg = round(calculate_fantasy_ppg(stats, scoring), 2)
+            games_sample = stats.games_played
+        elif entry.fantrax_fppg is not None:
+            fppg = round(entry.fantrax_fppg, 2)
+            games_sample = entry.fantrax_gp or 0
+        else:
+            fppg = 0.0
+            games_sample = 0
         team_code = entry.nba_team or (stats.nba_team if stats else "")
         upcoming_games = upcoming_games_by_team.get(team_code, 0)
 
@@ -250,4 +261,102 @@ def format_lineup_report(result: LineupAuditResult) -> str:
         for ev in result.healthy_on_ir:
             lines.append(f"- {ev.entry.name} ({ev.entry.nba_team}, {ev.fppg:.1f} FP/G)")
 
+    return "\n".join(lines)
+
+
+def validate_scoring(
+    roster: TeamRoster,
+    stats_by_name: dict[str, PlayerStats],
+    tolerance_fppg: float = 0.5,
+) -> list[ScoringValidationRow]:
+    """Dual-validate manual season FP/G calculation against Fantrax's reported FP/G."""
+    rows: list[ScoringValidationRow] = []
+    for entry in roster.entries:
+        name_key = normalize_player_name(entry.name)
+        stats = stats_by_name.get(name_key)
+        manual_fppg = stats.season_fppg if stats is not None else None
+        manual_gp = stats.season_games_played if stats is not None else None
+        fantrax_fppg = entry.fantrax_fppg
+        fantrax_gp = entry.fantrax_gp
+
+        if fantrax_fppg is None or manual_fppg is None:
+            note = "missing Fantrax FP/G" if fantrax_fppg is None else "no NBA game logs"
+            rows.append(
+                ScoringValidationRow(
+                    player_name=entry.name,
+                    nba_team=entry.nba_team,
+                    fantrax_gp=fantrax_gp,
+                    manual_gp=manual_gp,
+                    fantrax_fppg=fantrax_fppg,
+                    manual_fppg=manual_fppg,
+                    diff_fppg=None,
+                    within_tolerance=True,
+                    note=note,
+                )
+            )
+            continue
+
+        diff = round(manual_fppg - fantrax_fppg, 2)
+        within = abs(diff) <= tolerance_fppg
+        note = ""
+        if fantrax_gp is not None and manual_gp is not None and fantrax_gp != manual_gp:
+            note = f"GP diff ({fantrax_gp} vs {manual_gp})"
+        elif diff > 0.02:
+            note = "likely TF/FF/EJ penalty"
+        elif not within:
+            note = "check scoring weights"
+
+        rows.append(
+            ScoringValidationRow(
+                player_name=entry.name,
+                nba_team=entry.nba_team,
+                fantrax_gp=fantrax_gp,
+                manual_gp=manual_gp,
+                fantrax_fppg=round(fantrax_fppg, 2),
+                manual_fppg=round(manual_fppg, 2),
+                diff_fppg=diff,
+                within_tolerance=within,
+                note=note,
+            )
+        )
+    return rows
+
+
+def format_validation_report(
+    team_name: str,
+    rows: list[ScoringValidationRow],
+    tolerance_fppg: float = 0.5,
+) -> str:
+    """Format a tabular dual-validation report comparing manual vs Fantrax FP/G."""
+    lines = [
+        f"Dual Scoring Validation: {team_name} (tolerance +/-{tolerance_fppg:.2f} FP/G)",
+        f"{'Player':<24} {'GP(Fx/NBA)':<11} {'Fantrax':>8} {'Manual':>8} {'Diff':>7}  Status",
+        "-" * 74,
+    ]
+    diffs: list[float] = []
+    flagged = 0
+    for row in rows:
+        gp_str = f"{row.fantrax_gp if row.fantrax_gp is not None else '-'}/{row.manual_gp if row.manual_gp is not None else '-'}"
+        fx_str = f"{row.fantrax_fppg:.2f}" if row.fantrax_fppg is not None else "n/a"
+        man_str = f"{row.manual_fppg:.2f}" if row.manual_fppg is not None else "n/a"
+        if row.diff_fppg is not None:
+            diffs.append(abs(row.diff_fppg))
+            diff_str = f"{row.diff_fppg:+.2f}"
+            status = "OK" if row.within_tolerance else "CHECK"
+            if not row.within_tolerance:
+                flagged += 1
+        else:
+            diff_str = "n/a"
+            status = "SKIP"
+        if row.note:
+            status = f"{status} ({row.note})"
+        lines.append(f"{row.player_name[:24]:<24} {gp_str:<11} {fx_str:>8} {man_str:>8} {diff_str:>7}  {status}")
+
+    if diffs:
+        mae = sum(diffs) / len(diffs)
+        max_err = max(diffs)
+        lines.append("-" * 74)
+        lines.append(
+            f"Validated {len(diffs)} players | Mean abs diff: {mae:.2f} FP/G | " f"Max abs diff: {max_err:.2f} FP/G | Flagged: {flagged}"
+        )
     return "\n".join(lines)
