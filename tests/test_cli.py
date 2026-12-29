@@ -6,13 +6,7 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 from fantrax_nba_assistant.cli import main
-from fantrax_nba_assistant.models import (
-    InjuryReport,
-    PlayerStats,
-    RosterEntry,
-    RosterStatus,
-    TeamRoster,
-)
+from fantrax_nba_assistant.models import InjuryReport, PlayerStats, RosterEntry, RosterStatus, TeamRoster
 
 
 def _sample_roster() -> TeamRoster:

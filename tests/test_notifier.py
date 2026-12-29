@@ -7,13 +7,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from fantrax_nba_assistant.config import NotificationConfig
-from fantrax_nba_assistant.notifier import (
-    ConsoleNotifier,
-    IMessageNotifier,
-    NotificationError,
-    TwilioSMSNotifier,
-    build_notifier,
-)
+from fantrax_nba_assistant.notifier import ConsoleNotifier, IMessageNotifier, NotificationError, TwilioSMSNotifier, build_notifier
 
 
 def test_imessage_notifier_invokes_osascript_safely():

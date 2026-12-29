@@ -8,11 +8,7 @@ import pytest
 
 from fantrax_nba_assistant.fantrax import FantraxAPIError, FantraxAuthError, FantraxClient
 from fantrax_nba_assistant.models import RosterStatus
-from fantrax_nba_assistant.normalize import (
-    format_display_name,
-    normalize_player_name,
-    normalize_team_abbrev,
-)
+from fantrax_nba_assistant.normalize import format_display_name, normalize_player_name, normalize_team_abbrev
 
 
 def _mock_response(json_data=None, status_code=200, text=""):

@@ -16,6 +16,7 @@ from fantrax_nba_assistant.state import InjuryStateStore, format_injury_alert
 
 
 def build_parser() -> argparse.ArgumentParser:
+    """Build the top-level CLI argument parser."""
     parser = argparse.ArgumentParser(
         prog="fantrax-nba",
         description="Fantrax NBA Points-League Lineup Scanner & Injury Alert Assistant",
@@ -37,9 +38,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Scan your roster for high scorers on the bench and injured starters",
     )
     p_lineup.add_argument("--period", type=int, default=None, help="Fantrax scoring period")
-    p_lineup.add_argument(
-        "--dry-run", action="store_true", help="Print report to console without sending text"
-    )
+    p_lineup.add_argument("--dry-run", action="store_true", help="Print report to console without sending text")
     p_lineup.add_argument(
         "--always-notify",
         action="store_true",
@@ -91,13 +90,12 @@ def build_parser() -> argparse.ArgumentParser:
 
 def _require_league_id(cfg: AppConfig) -> str:
     if not cfg.league_id or cfg.league_id == "your_league_id_here":
-        raise ValueError(
-            "FANTRAX_LEAGUE_ID is not configured. Copy .env.example to .env and set your League ID."
-        )
+        raise ValueError("FANTRAX_LEAGUE_ID is not configured. Copy .env.example to .env and set your League ID.")
     return cfg.league_id
 
 
 def cmd_doctor(cfg: AppConfig, fantrax: FantraxClient) -> int:
+    """Verify Fantrax league access (public vs private) and print team IDs."""
     league_id = _require_league_id(cfg)
     print(f"Checking Fantrax access for league '{league_id}'...")
     try:
@@ -130,6 +128,7 @@ def cmd_lineup_check(
     dry_run: bool = False,
     always_notify: bool = False,
 ) -> int:
+    """Run the points-league lineup scan and dispatch any alerts."""
     league_id = _require_league_id(cfg)
     roster = fantrax.find_team_roster(
         league_id=league_id,
@@ -174,6 +173,7 @@ def cmd_injury_check(
     dry_run: bool = False,
     alert_all_first_run: bool = False,
 ) -> int:
+    """Check for NBA injury status changes on the configured roster."""
     league_id = _require_league_id(cfg)
     roster = fantrax.find_team_roster(
         league_id=league_id,
@@ -200,6 +200,7 @@ def cmd_injury_check(
 
 
 def main(argv: list[str] | None = None) -> int:
+    """CLI entry point for the `fantrax-nba` command."""
     parser = build_parser()
     args = parser.parse_args(argv)
     cfg = load_config(config_path=args.config, env_path=args.env)

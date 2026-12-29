@@ -36,6 +36,8 @@ def default_nba_season(today: date | None = None) -> str:
 
 @dataclass(frozen=True)
 class AnalysisConfig:
+    """Parameters controlling recent stats lookback, schedule window, and alert thresholds."""
+
     lookback_games: int = 14
     schedule_window_days: int = 7
     min_bench_upgrade_points: float = 10.0
@@ -43,11 +45,14 @@ class AnalysisConfig:
     nba_season: str = ""
 
     def resolved_season(self, today: date | None = None) -> str:
+        """Return the configured NBA season or auto-detect the current season."""
         return self.nba_season.strip() or default_nba_season(today)
 
 
 @dataclass(frozen=True)
 class NotificationConfig:
+    """Notification channel and credentials loaded from environment variables."""
+
     channel: str = "imessage"  # imessage | twilio | console
     imessage_recipient: str = ""
     twilio_account_sid: str = ""
@@ -58,6 +63,8 @@ class NotificationConfig:
 
 @dataclass(frozen=True)
 class AppConfig:
+    """Top-level application configuration."""
+
     league_id: str
     team_id: str = ""
     team_name: str = ""

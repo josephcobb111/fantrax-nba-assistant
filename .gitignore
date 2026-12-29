@@ -1,21 +1,126 @@
-# Environment
-.env
-.venv/
-venv/
+# Byte-compiled / optimized / DLL files
 __pycache__/
 *.py[cod]
-*.egg-info/
-dist/
+*$py.class
+
+# C extensions
+*.so
+
+# Distribution / packaging
+.Python
 build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+share/python-wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+MANIFEST
 
-# Local config & runtime state (keep secrets and local state out of git)
-config.yaml
-state/
-*.json.bak
-logs/
+# PyInstaller
+*.manifest
+*.spec
 
-# macOS / Editor
-.DS_Store
-.vscode/
-.idea/
+# Installer logs
+pip-log.txt
+pip-delete-this-directory.txt
+
+# Unit test / coverage reports
+htmlcov/
+.tox/
+.nox/
+.coverage
+.coverage.*
+.cache
+nosetests.xml
+coverage.xml
+*.cover
+*.py,cover
+.hypothesis/
 .pytest_cache/
+cover/
+
+# Translations
+*.mo
+*.pot
+
+# Logs & local app state
+*.log
+logs/
+state/
+config.yaml
+*.json.bak
+
+# Sphinx documentation
+docs/_build/
+
+# PyBuilder
+.pybuilder/
+target/
+
+# Jupyter Notebook
+.ipynb_checkpoints
+
+# IPython
+profile_default/
+ipython_config.py
+
+# pyenv / pipenv / poetry / pdm
+.python-version
+.pdm.toml
+.pdm-python
+.pdm-build/
+__pypackages__/
+
+# Environments
+.env
+.venv
+env/
+venv/
+ENV/
+env.bak/
+venv.bak/
+
+# IDEs / editors
+.spyderproject
+.spyproject
+.ropeproject
+.idea/
+.vscode/
+
+# mkdocs documentation
+/site
+
+# mypy / type checkers
+.mypy_cache/
+.dmypy.json
+dmypy.json
+.pyre/
+.pytype/
+
+# pip v19 -e metadata
+pip-wheel-metadata/
+
+# Mac Stuff
+.DS_Store
+
+# edgetest
+.edgetest/
+
+# pylint
+pylint-report.txt
+
+# conda packaging
+conda-pkg
+
+# ruff
+.ruff_cache/

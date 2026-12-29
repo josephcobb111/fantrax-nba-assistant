@@ -1,4 +1,7 @@
-# Fantrax NBA Assistant
+# fantrax_nba_assistant
+
+[![image](https://img.shields.io/badge/python-3.10+-green.svg)](https://www.python.org)
+[![image](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/astral-sh/ruff/main/assets/badge/v2.json)](https://github.com/astral-sh/ruff)
 
 A Python assistant for **Fantrax Fantasy Basketball Points Leagues** that:
 1. **Scans your lineup** weekly (or daily) to spot high-scoring players sitting on your bench, position-compatible starter upgrades based on recent fantasy PPG × upcoming NBA games, injured starters, and healthy players left on IR.
@@ -10,16 +13,19 @@ A Python assistant for **Fantrax Fantasy Basketball Points Leagues** that:
 
 ## Quick Start
 
-### 1. Create a virtual environment and install
+Create a virtual environment with Python 3.10+ and install:
 
 ```bash
-cd ~/workspace/repositories/fantrax-nba-assistant
-python3 -m venv .venv
-source .venv/bin/activate
 pip install -e ".[dev]"
 ```
 
-### 2. Configure your league and notifications
+Or install directly from GitHub:
+
+```bash
+pip install git+ssh://git@github.com/josephcobb111/fantrax-nba-assistant.git
+```
+
+### Configure your league and notifications
 
 ```bash
 cp .env.example .env
@@ -38,61 +44,43 @@ fantrax-nba doctor
 
 3. Edit `config.yaml` to match your league's exact points scoring weights (`PTS`, `REB`, `AST`, `STL`, `BLK`, `TOV`, `FG3M`, etc.).
 
-### 3. Set up iMessage (easiest on Mac) or Twilio SMS
+### Set up iMessage (easiest on Mac) or Twilio SMS
 
-**Option A — macOS iMessage (recommended on Mac, free & no carrier registration):**
-1. Ensure **Messages.app** is signed into iMessage on your Mac.
-2. In `.env`, set:
-   ```env
-   NOTIFY_CHANNEL=imessage
-   IMESSAGE_RECIPIENT=+15551234567
-   ```
-3. Run `fantrax-nba test-notify`. macOS may prompt you once to allow Terminal to control Messages (`System Settings -> Privacy & Security -> Automation`).
+* **macOS iMessage (recommended on Mac):** Set `NOTIFY_CHANNEL=imessage` and `IMESSAGE_RECIPIENT=+15551234567` in `.env`, then run `fantrax-nba test-notify`.
+* **Twilio SMS:** Set `NOTIFY_CHANNEL=twilio` and fill in `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, `TWILIO_FROM_NUMBER`, and `TWILIO_TO_NUMBER` in `.env`.
 
-**Option B — Twilio SMS (works on Linux / GitHub Actions too):**
-Set `NOTIFY_CHANNEL=twilio` and fill in `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, `TWILIO_FROM_NUMBER`, and `TWILIO_TO_NUMBER` in `.env`.
-
----
-
-## Usage
+### Usage
 
 ```bash
-# Check Fantrax access and list teams in your league
-fantrax-nba doctor
+fantrax-nba doctor                   # Check Fantrax access and list teams
+fantrax-nba lineup-check --dry-run   # Preview weekly lineup scan in terminal
+fantrax-nba lineup-check             # Scan lineup and send alert if needed
+fantrax-nba injury-check             # Alert on new NBA injury status changes
+fantrax-nba run-all                  # Run both lineup and injury checks
+```
 
-# Dry-run a weekly lineup audit (prints to terminal without texting)
-fantrax-nba lineup-check --dry-run
+### Automate Weekly on macOS (`launchd`)
 
-# Run a lineup audit and text you if any swaps or injured starters are found
-fantrax-nba lineup-check
-
-# Check for NBA injury status changes on your roster (stateful, alerts only on changes)
-fantrax-nba injury-check
-
-# Run both lineup audit and injury check
-fantrax-nba run-all
+```bash
+mkdir -p logs
+cp scripts/com.fantrax.nba-assistant.plist.example ~/Library/LaunchAgents/com.fantrax.nba-assistant.weekly.plist
+launchctl load ~/Library/LaunchAgents/com.fantrax.nba-assistant.weekly.plist
 ```
 
 ---
 
-## Automate Weekly on macOS (`launchd`)
+## Documentation
 
-1. Copy the template plist and adjust paths/schedule if desired:
-   ```bash
-   mkdir -p logs
-   cp scripts/com.fantrax.nba-assistant.plist.example ~/Library/LaunchAgents/com.fantrax.nba-assistant.weekly.plist
-   ```
-2. Load the schedule (defaults to every Monday at 9:00 AM):
-   ```bash
-   launchctl load ~/Library/LaunchAgents/com.fantrax.nba-assistant.weekly.plist
-   ```
-
-You can duplicate the plist with `injury-check` and `StartInterval` (e.g., `3600` for hourly checks) for near-real-time NBA injury texts.
-
----
-
-## Development & Tests
+Full documentation is available in [docs/README.md](docs/README.md) and on [GitHub Pages](https://github.com/josephcobb111/fantrax-nba-assistant/build/html/index.html). Build locally with:
 
 ```bash
-pytest
+make sphinx
 ```
+
+## Bugs / Requests
+
+Please use the [GitHub issue tracker](https://github.com/josephcobb111/fantrax-nba-assistant/issues) to submit bugs or request features.
+
+## Changelog
+
+Consult the [Changelog](CHANGELOG.md) for the latest release information.

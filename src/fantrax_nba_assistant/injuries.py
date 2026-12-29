@@ -36,18 +36,14 @@ class InjuryClient:
         for group in team_groups:
             if not isinstance(group, dict):
                 continue
-            group_team = normalize_team_abbrev(
-                (group.get("team") or {}).get("abbreviation") or group.get("abbreviation")
-            )
+            group_team = normalize_team_abbrev((group.get("team") or {}).get("abbreviation") or group.get("abbreviation"))
             items = group.get("injuries") or []
 
             for item in items:
                 if not isinstance(item, dict):
                     continue
                 athlete = item.get("athlete") or {}
-                player_name = str(
-                    athlete.get("displayName") or athlete.get("fullName") or ""
-                ).strip()
+                player_name = str(athlete.get("displayName") or athlete.get("fullName") or "").strip()
                 if not player_name:
                     continue
 
@@ -58,21 +54,14 @@ class InjuryClient:
                 )
 
                 # Injury details may be top-level on `item` or nested under `item["injury"]`
-                nested = item.get("injury") if isinstance(item.get("injury"), dict) else {}
-                details = item.get("details") or nested.get("details") or {}
+                raw_nested = item.get("injury")
+                nested: dict[str, Any] = raw_nested if isinstance(raw_nested, dict) else {}
+                raw_details = item.get("details") or nested.get("details")
+                details: dict[str, Any] = raw_details if isinstance(raw_details, dict) else {}
 
-                status = str(
-                    item.get("status")
-                    or details.get("fantasyStatus")
-                    or nested.get("type")
-                    or "Unknown"
-                ).strip()
+                status = str(item.get("status") or details.get("fantasyStatus") or nested.get("type") or "Unknown").strip()
                 comment = str(
-                    item.get("shortComment")
-                    or nested.get("shortComment")
-                    or item.get("longComment")
-                    or nested.get("longComment")
-                    or ""
+                    item.get("shortComment") or nested.get("shortComment") or item.get("longComment") or nested.get("longComment") or ""
                 ).strip()
                 return_date = details.get("returnDate")
                 injury_type = details.get("type")

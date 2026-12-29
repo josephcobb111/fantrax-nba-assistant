@@ -8,7 +8,6 @@ from fantrax_nba_assistant.models import (
     LineupAuditResult,
     PlayerEvaluation,
     PlayerStats,
-    RosterEntry,
     RosterStatus,
     SwapRecommendation,
     TeamRoster,
@@ -123,9 +122,7 @@ def analyze_lineup(
 
     starters = [ev for ev in evaluations if ev.entry.roster_status == RosterStatus.ACTIVE]
     bench = [ev for ev in evaluations if ev.entry.roster_status == RosterStatus.RESERVE]
-    ir_players = [
-        ev for ev in evaluations if ev.entry.roster_status == RosterStatus.INJURED_RESERVE
-    ]
+    ir_players = [ev for ev in evaluations if ev.entry.roster_status == RosterStatus.INJURED_RESERVE]
 
     # 1. Injured active starters (Out, Doubtful, Questionable, Day-To-Day)
     injured_starters = [ev for ev in starters if ev.is_out or ev.is_questionable]
@@ -135,11 +132,7 @@ def analyze_lineup(
 
     # 3. High scorers sitting on the bench (healthy + above FPTS/G threshold)
     high_scorers_on_bench = sorted(
-        [
-            ev
-            for ev in bench
-            if not ev.is_out and ev.fppg >= analysis_config.high_scorer_fppg_threshold
-        ],
+        [ev for ev in bench if not ev.is_out and ev.fppg >= analysis_config.high_scorer_fppg_threshold],
         key=lambda ev: (ev.projected_points, ev.fppg),
         reverse=True,
     )
@@ -162,13 +155,11 @@ def analyze_lineup(
         for starter_ev in starters:
             if starter_ev.entry.player_id in used_starter_ids:
                 continue
-            if not can_fill_slot(
-                bench_ev.entry.eligible_positions, starter_ev.entry.slot_position
-            ):
+            if not can_fill_slot(bench_ev.entry.eligible_positions, starter_ev.entry.slot_position):
                 continue
 
             gain = round(bench_ev.projected_points - starter_ev.projected_points, 1)
-            if starter_ev.is_out and bench_ev.projected_points > 0:
+            if starter_ev.is_out and starter_ev.injury is not None and bench_ev.projected_points > 0:
                 reason = (
                     f"{starter_ev.entry.name} is {starter_ev.injury.status} "
                     f"(proj +{gain:.1f} pts over next {analysis_config.schedule_window_days}d)"
@@ -229,9 +220,7 @@ def format_lineup_report(result: LineupAuditResult) -> str:
             detail = f" - {ev.injury.comment}" if (ev.injury and ev.injury.comment) else ""
             if len(detail) > 120:
                 detail = detail[:117] + "..."
-            lines.append(
-                f"- {ev.entry.name} ({ev.entry.slot_position}, {ev.entry.nba_team}): {status}{detail}"
-            )
+            lines.append(f"- {ev.entry.name} ({ev.entry.slot_position}, {ev.entry.nba_team}): {status}{detail}")
 
     if result.swap_recommendations:
         lines.append("")
@@ -245,9 +234,7 @@ def format_lineup_report(result: LineupAuditResult) -> str:
 
     if result.high_scorers_on_bench:
         already_flagged = {rec.bench_player.entry.player_id for rec in result.swap_recommendations}
-        extra = [
-            ev for ev in result.high_scorers_on_bench if ev.entry.player_id not in already_flagged
-        ]
+        extra = [ev for ev in result.high_scorers_on_bench if ev.entry.player_id not in already_flagged]
         if extra:
             lines.append("")
             lines.append("HIGH SCORERS ON BENCH:")

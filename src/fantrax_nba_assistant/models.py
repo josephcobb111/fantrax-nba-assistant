@@ -7,6 +7,8 @@ from enum import Enum
 
 
 class RosterStatus(str, Enum):
+    """Normalized Fantrax roster slot status."""
+
     ACTIVE = "ACTIVE"
     RESERVE = "RESERVE"
     INJURED_RESERVE = "INJURED_RESERVE"
@@ -15,6 +17,7 @@ class RosterStatus(str, Enum):
 
     @classmethod
     def from_raw(cls, raw: str | None) -> "RosterStatus":
+        """Parse a raw Fantrax status string into a normalized RosterStatus."""
         if not raw:
             return cls.UNKNOWN
         normalized = raw.strip().upper().replace(" ", "_").replace("-", "_")
@@ -117,12 +120,14 @@ class PlayerEvaluation:
 
     @property
     def is_out(self) -> bool:
+        """Return True if the player is ruled Out, Suspended, or Injured."""
         if not self.injury:
             return False
         return self.injury.status.strip().upper() in {"OUT", "O", "SUSPENDED", "INJ"}
 
     @property
     def is_questionable(self) -> bool:
+        """Return True if the player is Day-To-Day, Questionable, or Doubtful."""
         if not self.injury:
             return False
         return self.injury.status.strip().upper() in {
@@ -159,12 +164,8 @@ class LineupAuditResult:
 
     @property
     def has_alerts(self) -> bool:
-        return bool(
-            self.swap_recommendations
-            or self.high_scorers_on_bench
-            or self.injured_starters
-            or self.healthy_on_ir
-        )
+        """Return True if the lineup audit produced at least one actionable alert."""
+        return bool(self.swap_recommendations or self.high_scorers_on_bench or self.injured_starters or self.healthy_on_ir)
 
 
 @dataclass(frozen=True)

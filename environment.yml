@@ -1,0 +1,9 @@
+name: fantrax_nba_assistant
+channels:
+    - conda-forge
+dependencies:
+    - python>=3.10
+    - requests>=2.31.0
+    - PyYAML>=6.0.1
+    - python-dotenv>=1.0.0
+    - nba_api>=1.4.1

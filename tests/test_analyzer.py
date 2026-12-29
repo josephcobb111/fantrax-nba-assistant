@@ -2,20 +2,9 @@
 
 from __future__ import annotations
 
-from fantrax_nba_assistant.analyzer import (
-    analyze_lineup,
-    calculate_fantasy_ppg,
-    can_fill_slot,
-    format_lineup_report,
-)
+from fantrax_nba_assistant.analyzer import analyze_lineup, calculate_fantasy_ppg, can_fill_slot, format_lineup_report
 from fantrax_nba_assistant.config import DEFAULT_SCORING, AnalysisConfig
-from fantrax_nba_assistant.models import (
-    InjuryReport,
-    PlayerStats,
-    RosterEntry,
-    RosterStatus,
-    TeamRoster,
-)
+from fantrax_nba_assistant.models import InjuryReport, PlayerStats, RosterEntry, RosterStatus, TeamRoster
 
 
 def test_calculate_fantasy_ppg():

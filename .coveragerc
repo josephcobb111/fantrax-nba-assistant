@@ -1,0 +1,8 @@
+[run]
+omit =
+  tests/*
+  src/fantrax_nba_assistant/_version.py
+  src/fantrax_nba_assistant/_git_version.py
+
+[report]
+show_missing = True

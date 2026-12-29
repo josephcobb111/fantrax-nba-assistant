@@ -26,6 +26,8 @@ class NotificationError(RuntimeError):
 
 
 class Notifier(ABC):
+    """Abstract interface for alert notification backends."""
+
     @abstractmethod
     def send(self, message: str) -> None:
         """Deliver a text alert message."""
@@ -43,18 +45,13 @@ class IMessageNotifier(Notifier):
 
     def __init__(self, recipient: str, runner=subprocess.run) -> None:
         if not recipient:
-            raise NotificationError(
-                "IMESSAGE_RECIPIENT is not set. Provide a phone number (+15551234567) "
-                "or Apple ID email in .env."
-            )
+            raise NotificationError("IMESSAGE_RECIPIENT is not set. Provide a phone number (+15551234567) " "or Apple ID email in .env.")
         self.recipient = recipient
         self._runner = runner
 
     def send(self, message: str) -> None:
         if platform.system() != "Darwin":
-            raise NotificationError(
-                "iMessage notifications require macOS. Switch NOTIFY_CHANNEL=twilio or console."
-            )
+            raise NotificationError("iMessage notifications require macOS. Switch NOTIFY_CHANNEL=twilio or console.")
 
         result = self._runner(
             ["osascript", "-e", IMESSAGE_APPLESCRIPT, "--", self.recipient, message],
@@ -104,10 +101,7 @@ class TwilioSMSNotifier(Notifier):
         self.timeout = timeout
 
     def send(self, message: str) -> None:
-        url = (
-            f"https://api.twilio.com/2010-04-01/Accounts/"
-            f"{self.account_sid}/Messages.json"
-        )
+        url = f"https://api.twilio.com/2010-04-01/Accounts/" f"{self.account_sid}/Messages.json"
         try:
             resp = self.session.post(
                 url,
@@ -123,9 +117,7 @@ class TwilioSMSNotifier(Notifier):
             raise NotificationError(f"Network error sending Twilio SMS: {exc}") from exc
 
         if not resp.ok:
-            raise NotificationError(
-                f"Twilio SMS failed (HTTP {resp.status_code}): {resp.text[:250]}"
-            )
+            raise NotificationError(f"Twilio SMS failed (HTTP {resp.status_code}): {resp.text[:250]}")
 
 
 def build_notifier(config: NotificationConfig, *, dry_run: bool = False) -> Notifier:
@@ -141,6 +133,4 @@ def build_notifier(config: NotificationConfig, *, dry_run: bool = False) -> Noti
             from_number=config.twilio_from_number,
             to_number=config.twilio_to_number,
         )
-    raise NotificationError(
-        f"Unsupported NOTIFY_CHANNEL '{config.channel}'. Use 'imessage', 'twilio', or 'console'."
-    )
+    raise NotificationError(f"Unsupported NOTIFY_CHANNEL '{config.channel}'. Use 'imessage', 'twilio', or 'console'.")

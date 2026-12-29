@@ -18,16 +18,18 @@ class InjuryStateStore:
         self.path = path
 
     def load(self) -> dict[str, dict[str, str]]:
+        """Load the saved injury state dictionary from disk."""
         if not self.path.exists():
             return {}
-        with self.path.open("r", encoding="utf-8") as fh:
-            data = json.load(fh)
+        with self.path.open("r", encoding="utf-8") as file_handle:
+            data = json.load(file_handle)
         return data if isinstance(data, dict) else {}
 
     def save(self, state: dict[str, dict[str, str]]) -> None:
+        """Persist the injury state dictionary to disk."""
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        with self.path.open("w", encoding="utf-8") as fh:
-            json.dump(state, fh, indent=2, sort_keys=True)
+        with self.path.open("w", encoding="utf-8") as file_handle:
+            json.dump(state, file_handle, indent=2, sort_keys=True)
 
     def detect_changes(
         self,
@@ -57,9 +59,7 @@ class InjuryStateStore:
 
             if is_first_run:
                 # On initial seed, alert only on injured ACTIVE starters unless alert_on_first_run
-                if injury is not None and (
-                    alert_on_first_run or entry.roster_status == RosterStatus.ACTIVE
-                ):
+                if injury is not None and (alert_on_first_run or entry.roster_status == RosterStatus.ACTIVE):
                     changes.append(
                         InjuryChange(
                             player_name=entry.name,
@@ -104,10 +104,7 @@ def format_injury_alert(team_name: str, changes: list[InjuryChange]) -> str:
             RosterStatus.INJURED_RESERVE: "IR",
         }.get(change.roster_status, change.roster_status.value)
 
-        line = (
-            f"- [{slot_tag}] {change.player_name} ({change.nba_team}): "
-            f"{change.previous_status} -> {change.current_status}"
-        )
+        line = f"- [{slot_tag}] {change.player_name} ({change.nba_team}): " f"{change.previous_status} -> {change.current_status}"
         if change.return_date:
             line += f" (est. return {change.return_date})"
         if change.comment:
