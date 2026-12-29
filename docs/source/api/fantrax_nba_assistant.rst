@@ -13,6 +13,7 @@ Submodules
    :maxdepth: 4
 
    fantrax_nba_assistant.analyzer
+   fantrax_nba_assistant.balance
    fantrax_nba_assistant.cli
    fantrax_nba_assistant.config
    fantrax_nba_assistant.fantrax

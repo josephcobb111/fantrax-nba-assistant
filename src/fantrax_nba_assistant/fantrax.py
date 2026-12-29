@@ -269,7 +269,7 @@ class FantraxClient:
         for team_id, team_data in raw_rosters.items():
             if not isinstance(team_data, dict):
                 continue
-            team_name = str(team_data.get("teamName") or (team_data.get("team") or {}).get("name") or team_id)
+            team_name = _fix_mojibake(str(team_data.get("teamName") or (team_data.get("team") or {}).get("name") or team_id))
             raw_items = team_data.get("rosterItems") or team_data.get("rosterRows") or []
             entries: list[RosterEntry] = []
             active_counts_by_pos: dict[str, int] = {}
@@ -700,6 +700,14 @@ def _extract_fxpa_row_cells(
         elif short_name == "GP":
             games_played = _safe_int(content)
     return fppg, total_fpts, games_played, opponent
+
+
+def _fix_mojibake(text: str) -> str:
+    """Repair UTF-8 bytes mis-decoded as Latin-1 by Fantrax's fxea API (e.g. team emojis)."""
+    try:
+        return text.encode("latin-1").decode("utf-8")
+    except (UnicodeEncodeError, UnicodeDecodeError):
+        return text
 
 
 def _safe_int(value: Any) -> int | None:

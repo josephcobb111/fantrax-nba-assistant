@@ -39,6 +39,13 @@ analysis:
   high_scorer_fppg_threshold: 30.0
   # Maximum acceptable |manual FP/G - Fantrax FP/G| delta during dual scoring validation
   validation_tolerance_fppg: 0.5
+  # Days of upcoming NBA schedule to simulate in `fantrax-nba balance-check`
+  balance_window_days: 28
+  # Desired non-IR positional composition for roster balance analysis
+  target_roster:
+    G: 6
+    F: 6
+    C: 3
   # Season string for nba_api (leave blank to auto-detect current NBA season, e.g. "2026-27")
   nba_season: ""
 

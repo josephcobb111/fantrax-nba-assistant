@@ -7,6 +7,7 @@ import sys
 from pathlib import Path
 
 from fantrax_nba_assistant.analyzer import analyze_weekly_lineups, format_validation_report, format_weekly_lineup_report, validate_scoring
+from fantrax_nba_assistant.balance import analyze_roster_balance, format_balance_report
 from fantrax_nba_assistant.config import AppConfig, load_config
 from fantrax_nba_assistant.fantrax import FantraxAPIError, FantraxAuthError, FantraxClient
 from fantrax_nba_assistant.injuries import InjuryClient
@@ -103,6 +104,29 @@ def build_parser() -> argparse.ArgumentParser:
         type=float,
         default=None,
         help="Override waiver/bench replacement FP/G for uneven (e.g. 2-for-1) trades",
+    )
+
+    # balance-check
+    p_bal = subparsers.add_parser(
+        "balance-check",
+        help="Simulate roster positional balance, bench overflow, marginal value, and counterfactual swaps",
+    )
+    p_bal.add_argument(
+        "--days",
+        type=int,
+        default=None,
+        help="Upcoming NBA schedule days to simulate (default: 28 from config.yaml)",
+    )
+    p_bal.add_argument(
+        "--include-ir",
+        action="store_true",
+        help="Include IR players as healthy to preview roster logjam once they return",
+    )
+    p_bal.add_argument(
+        "--fppg-source",
+        choices=["recent", "season", "fantrax"],
+        default=None,
+        help="Override FP/G metric used in simulation (default from config.yaml)",
     )
 
     # run-all
@@ -444,6 +468,80 @@ def cmd_trade_check(
     return 0
 
 
+def cmd_balance_check(
+    cfg: AppConfig,
+    fantrax: FantraxClient,
+    nba_stats: NBAStatsClient,
+    injuries_client: InjuryClient,
+    *,
+    days: int | None = None,
+    include_ir: bool = False,
+    fppg_source: str | None = None,
+) -> int:
+    """Simulate multi-week roster utilization, bench overflow, and positional rebalance impact."""
+    league_id = _require_league_id(cfg)
+    sim_days = days if days is not None else cfg.analysis.balance_window_days
+    source = fppg_source or cfg.analysis.fppg_source
+
+    league_info = fantrax.get_league_info(league_id) if not fantrax.uses_web_api else None
+    players_by_id = fantrax.get_nba_players() if not fantrax.uses_web_api else None
+
+    active_limits: dict[str, int] = {}
+    player_positions_by_name: dict[str, tuple[str, ...]] = {}
+    if isinstance(league_info, dict):
+        constraints = (league_info.get("rosterInfo") or {}).get("positionConstraints") or {}
+        for pos_name, rule in constraints.items():
+            if isinstance(rule, dict) and rule.get("maxActive") is not None:
+                active_limits[str(pos_name).upper()] = int(rule["maxActive"])
+        if players_by_id:
+            p_info = league_info.get("playerInfo") or {}
+            for pid, p_meta in players_by_id.items():
+                key = normalize_player_name(p_meta.name)
+                league_p = p_info.get(pid) if isinstance(p_info, dict) else None
+                if isinstance(league_p, dict) and league_p.get("eligiblePos"):
+                    player_positions_by_name[key] = parse_positions(league_p.get("eligiblePos"))
+                elif p_meta.positions:
+                    player_positions_by_name[key] = p_meta.positions
+
+    all_rosters = fantrax.get_team_rosters(
+        league_id,
+        players_by_id=players_by_id,
+        league_info=league_info,
+    )
+    my_team_id = cfg.team_id
+    if not my_team_id and cfg.team_name:
+        needle = cfg.team_name.strip().lower()
+        matches = [r.team_id for r in all_rosters.values() if needle in r.team_name.lower()]
+        if len(matches) == 1:
+            my_team_id = matches[0]
+    if my_team_id not in all_rosters:
+        raise FantraxAPIError(f"Could not locate team '{cfg.team_id or cfg.team_name}' in league '{league_id}'.")
+
+    season = cfg.analysis.resolved_season()
+    stats_by_name = nba_stats.get_recent_player_stats(
+        season=season,
+        last_n_games=cfg.analysis.lookback_games,
+        scoring=cfg.scoring,
+    )
+    injuries = injuries_client.get_nba_injuries()
+    daily_teams = nba_stats.get_daily_playing_teams(days=sim_days)
+
+    result = analyze_roster_balance(
+        roster=all_rosters[my_team_id],
+        stats_by_name=stats_by_name,
+        injuries_by_name=injuries,
+        daily_playing_teams=daily_teams,
+        active_limits=active_limits or None,
+        target_roster=cfg.analysis.target_roster,
+        fppg_source=source,
+        include_ir=include_ir,
+        all_rosters=all_rosters,
+        player_positions_by_name=player_positions_by_name,
+    )
+    print(format_balance_report(result))
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     """CLI entry point for the `fantrax-nba` command."""
     parser = build_parser()
@@ -496,6 +594,17 @@ def main(argv: list[str] | None = None) -> int:
                 get=args.get,
                 include_counters=args.counters,
                 replacement_fppg=args.replacement_fppg,
+            )
+
+        if args.command == "balance-check":
+            return cmd_balance_check(
+                cfg,
+                fantrax,
+                nba_stats,
+                injuries_client,
+                days=args.days,
+                include_ir=args.include_ir,
+                fppg_source=args.fppg_source,
             )
 
         if args.command == "lineup-check":

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, timedelta
 from typing import Any
 
@@ -236,6 +237,16 @@ class NBAStatsClient:
             )
         return stats_map
 
+    def _fetch_teams_for_day(self, day: date) -> set[str]:
+        day_str = day.strftime("%Y%m%d")
+        resp = self.session.get(
+            ESPN_SCOREBOARD_URL,
+            params={"dates": day_str},
+            timeout=self.timeout,
+        )
+        resp.raise_for_status()
+        return set(self.extract_teams_from_scoreboard(resp.json()))
+
     def get_daily_playing_teams(
         self,
         start_date: date | None = None,
@@ -243,21 +254,12 @@ class NBAStatsClient:
     ) -> list[set[str]]:
         """Return a list of sets of NBA team abbreviations playing on each day."""
         start_date = start_date or date.today()
-        daily: list[set[str]] = []
+        day_list = [start_date + timedelta(days=offset) for offset in range(days)]
+        if days <= 2:
+            return [self._fetch_teams_for_day(day) for day in day_list]
 
-        for offset in range(days):
-            day = start_date + timedelta(days=offset)
-            day_str = day.strftime("%Y%m%d")
-            resp = self.session.get(
-                ESPN_SCOREBOARD_URL,
-                params={"dates": day_str},
-                timeout=self.timeout,
-            )
-            resp.raise_for_status()
-            payload = resp.json()
-            daily.append(set(self.extract_teams_from_scoreboard(payload)))
-
-        return daily
+        with ThreadPoolExecutor(max_workers=min(8, days)) as pool:
+            return list(pool.map(self._fetch_teams_for_day, day_list))
 
     def get_upcoming_game_counts(
         self,

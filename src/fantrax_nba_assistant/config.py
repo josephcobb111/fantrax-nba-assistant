@@ -31,6 +31,12 @@ DEFAULT_SCORING: dict[str, float] = {
     "EJ": -3.0,
 }
 
+DEFAULT_TARGET_ROSTER: dict[str, int] = {
+    "G": 6,
+    "F": 6,
+    "C": 3,
+}
+
 # Accept common Fantrax short aliases in config.yaml (e.g. ST -> STL, TO -> TOV, 3PTM -> FG3M)
 SCORING_KEY_ALIASES: dict[str, str] = {
     "ST": "STL",
@@ -60,6 +66,8 @@ class AnalysisConfig:
     high_scorer_fppg_threshold: float = 30.0
     validation_tolerance_fppg: float = 0.5
     fppg_source: str = "recent"  # recent | season | fantrax
+    balance_window_days: int = 28
+    target_roster: dict[str, int] = field(default_factory=lambda: dict(DEFAULT_TARGET_ROSTER))
     nba_season: str = ""
 
     def resolved_season(self, today: date | None = None) -> str:
@@ -123,6 +131,10 @@ def load_config(
         scoring[canonical] = float(value)
 
     analysis_raw = yaml_data.get("analysis") or {}
+    target_roster = dict(DEFAULT_TARGET_ROSTER)
+    if isinstance(analysis_raw.get("target_roster"), dict):
+        target_roster = {str(k).upper(): int(v) for k, v in analysis_raw["target_roster"].items()}
+
     analysis = AnalysisConfig(
         lookback_games=int(analysis_raw.get("lookback_games", 14)),
         schedule_window_days=int(analysis_raw.get("schedule_window_days", 7)),
@@ -131,6 +143,8 @@ def load_config(
         high_scorer_fppg_threshold=float(analysis_raw.get("high_scorer_fppg_threshold", 30.0)),
         validation_tolerance_fppg=float(analysis_raw.get("validation_tolerance_fppg", 0.5)),
         fppg_source=str(analysis_raw.get("fppg_source", "recent") or "recent").strip().lower(),
+        balance_window_days=int(analysis_raw.get("balance_window_days", 28)),
+        target_roster=target_roster,
         nba_season=str(analysis_raw.get("nba_season", "") or ""),
     )
 
