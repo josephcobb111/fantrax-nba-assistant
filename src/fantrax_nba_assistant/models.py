@@ -1,0 +1,180 @@
+"""Data models for Fantrax rosters, NBA stats, injuries, and alerts."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from enum import Enum
+
+
+class RosterStatus(str, Enum):
+    ACTIVE = "ACTIVE"
+    RESERVE = "RESERVE"
+    INJURED_RESERVE = "INJURED_RESERVE"
+    MINORS = "MINORS"
+    UNKNOWN = "UNKNOWN"
+
+    @classmethod
+    def from_raw(cls, raw: str | None) -> "RosterStatus":
+        if not raw:
+            return cls.UNKNOWN
+        normalized = raw.strip().upper().replace(" ", "_").replace("-", "_")
+        mapping = {
+            "ACTIVE": cls.ACTIVE,
+            "ACT": cls.ACTIVE,
+            "STARTER": cls.ACTIVE,
+            "RESERVE": cls.RESERVE,
+            "RES": cls.RESERVE,
+            "BENCH": cls.RESERVE,
+            "BN": cls.RESERVE,
+            "INJURED_RESERVE": cls.INJURED_RESERVE,
+            "INJURED": cls.INJURED_RESERVE,
+            "IR": cls.INJURED_RESERVE,
+            "IL": cls.INJURED_RESERVE,
+            "MINORS": cls.MINORS,
+            "MIN": cls.MINORS,
+        }
+        return mapping.get(normalized, cls.UNKNOWN)
+
+
+@dataclass(frozen=True)
+class PlayerInfo:
+    """Master player entry from Fantrax getPlayerIds."""
+
+    fantrax_id: str
+    name: str
+    team: str
+    positions: tuple[str, ...] = ()
+    rotowire_id: int | None = None
+    stats_inc_id: int | None = None
+
+
+@dataclass(frozen=True)
+class RosterEntry:
+    """A player slotted onto a specific Fantrax fantasy team."""
+
+    player_id: str
+    name: str
+    nba_team: str
+    slot_position: str
+    eligible_positions: tuple[str, ...]
+    roster_status: RosterStatus
+    salary: float | None = None
+
+
+@dataclass(frozen=True)
+class TeamRoster:
+    """A fantasy team and its roster for a scoring period."""
+
+    team_id: str
+    team_name: str
+    period: int | None
+    entries: list[RosterEntry] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class PlayerStats:
+    """Recent per-game NBA box-score averages for a player."""
+
+    player_name: str
+    nba_team: str
+    games_played: int
+    pts: float = 0.0
+    reb: float = 0.0
+    ast: float = 0.0
+    stl: float = 0.0
+    blk: float = 0.0
+    tov: float = 0.0
+    fg3m: float = 0.0
+    fgm: float = 0.0
+    fga: float = 0.0
+    ftm: float = 0.0
+    fta: float = 0.0
+
+
+@dataclass(frozen=True)
+class InjuryReport:
+    """Current injury record for an NBA player."""
+
+    player_name: str
+    nba_team: str
+    status: str  # e.g., "Out", "Day-To-Day", "Questionable", "Doubtful"
+    comment: str = ""
+    return_date: str | None = None
+    injury_type: str | None = None
+    updated_at: str | None = None
+
+
+@dataclass(frozen=True)
+class PlayerEvaluation:
+    """Combined roster, recent fantasy PPG, schedule, and injury evaluation."""
+
+    entry: RosterEntry
+    fppg: float
+    upcoming_games: int
+    projected_points: float
+    games_sample: int
+    injury: InjuryReport | None = None
+
+    @property
+    def is_out(self) -> bool:
+        if not self.injury:
+            return False
+        return self.injury.status.strip().upper() in {"OUT", "O", "SUSPENDED", "INJ"}
+
+    @property
+    def is_questionable(self) -> bool:
+        if not self.injury:
+            return False
+        return self.injury.status.strip().upper() in {
+            "DAY-TO-DAY",
+            "DTD",
+            "QUESTIONABLE",
+            "GTD",
+            "DOUBTFUL",
+        }
+
+
+@dataclass(frozen=True)
+class SwapRecommendation:
+    """Recommendation to start a bench player over a current starter."""
+
+    bench_player: PlayerEvaluation
+    starter_player: PlayerEvaluation
+    projected_gain: float
+    reason: str
+
+
+@dataclass(frozen=True)
+class LineupAuditResult:
+    """Full output of a weekly/daily lineup scan."""
+
+    team_name: str
+    period: int | None
+    schedule_window_days: int
+    swap_recommendations: list[SwapRecommendation] = field(default_factory=list)
+    high_scorers_on_bench: list[PlayerEvaluation] = field(default_factory=list)
+    injured_starters: list[PlayerEvaluation] = field(default_factory=list)
+    healthy_on_ir: list[PlayerEvaluation] = field(default_factory=list)
+    evaluations: list[PlayerEvaluation] = field(default_factory=list)
+
+    @property
+    def has_alerts(self) -> bool:
+        return bool(
+            self.swap_recommendations
+            or self.high_scorers_on_bench
+            or self.injured_starters
+            or self.healthy_on_ir
+        )
+
+
+@dataclass(frozen=True)
+class InjuryChange:
+    """A detected change in a rostered player's injury status."""
+
+    player_name: str
+    nba_team: str
+    roster_status: RosterStatus
+    previous_status: str
+    current_status: str
+    comment: str = ""
+    return_date: str | None = None

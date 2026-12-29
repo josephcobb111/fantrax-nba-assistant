@@ -1,0 +1,266 @@
+"""Command-line interface for the Fantrax NBA Fantasy Basketball Assistant."""
+
+from __future__ import annotations
+
+import argparse
+import sys
+from pathlib import Path
+
+from fantrax_nba_assistant.analyzer import analyze_lineup, format_lineup_report
+from fantrax_nba_assistant.config import AppConfig, load_config
+from fantrax_nba_assistant.fantrax import FantraxAPIError, FantraxAuthError, FantraxClient
+from fantrax_nba_assistant.injuries import InjuryClient
+from fantrax_nba_assistant.nba_stats import NBAStatsClient
+from fantrax_nba_assistant.notifier import NotificationError, build_notifier
+from fantrax_nba_assistant.state import InjuryStateStore, format_injury_alert
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="fantrax-nba",
+        description="Fantrax NBA Points-League Lineup Scanner & Injury Alert Assistant",
+    )
+    parser.add_argument("--config", type=Path, default=None, help="Path to config.yaml")
+    parser.add_argument("--env", type=Path, default=None, help="Path to .env file")
+
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    # doctor
+    subparsers.add_parser(
+        "doctor",
+        help="Check Fantrax league visibility (public vs private) and list teams",
+    )
+
+    # lineup-check
+    p_lineup = subparsers.add_parser(
+        "lineup-check",
+        help="Scan your roster for high scorers on the bench and injured starters",
+    )
+    p_lineup.add_argument("--period", type=int, default=None, help="Fantrax scoring period")
+    p_lineup.add_argument(
+        "--dry-run", action="store_true", help="Print report to console without sending text"
+    )
+    p_lineup.add_argument(
+        "--always-notify",
+        action="store_true",
+        help="Send a notification even when no swaps or injuries are flagged",
+    )
+
+    # injury-check
+    p_inj = subparsers.add_parser(
+        "injury-check",
+        help="Check for NBA injury status changes on your roster",
+    )
+    p_inj.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Print alerts to console without sending text or saving state",
+    )
+    p_inj.add_argument(
+        "--alert-all-first-run",
+        action="store_true",
+        help="On initial run, alert on all injured rostered players (not only active starters)",
+    )
+
+    # run-all
+    p_all = subparsers.add_parser(
+        "run-all",
+        help="Run both lineup-check and injury-check",
+    )
+    p_all.add_argument("--period", type=int, default=None, help="Fantrax scoring period")
+    p_all.add_argument("--dry-run", action="store_true", help="Print reports without sending text")
+    p_all.add_argument(
+        "--always-notify",
+        action="store_true",
+        help="Send lineup notification even when all clear",
+    )
+
+    # test-notify
+    p_test = subparsers.add_parser(
+        "test-notify",
+        help="Send a test iMessage/SMS to verify notification setup",
+    )
+    p_test.add_argument(
+        "--message",
+        default="Fantrax NBA Assistant test alert: notifications are working!",
+        help="Custom test message body",
+    )
+
+    return parser
+
+
+def _require_league_id(cfg: AppConfig) -> str:
+    if not cfg.league_id or cfg.league_id == "your_league_id_here":
+        raise ValueError(
+            "FANTRAX_LEAGUE_ID is not configured. Copy .env.example to .env and set your League ID."
+        )
+    return cfg.league_id
+
+
+def cmd_doctor(cfg: AppConfig, fantrax: FantraxClient) -> int:
+    league_id = _require_league_id(cfg)
+    print(f"Checking Fantrax access for league '{league_id}'...")
+    try:
+        rosters = fantrax.get_team_rosters(league_id=league_id)
+    except FantraxAuthError as exc:
+        print(f"\n[PRIVATE LEAGUE] {exc}")
+        print("\nNext steps:")
+        print("  Option A (easiest): Ask your commissioner to make the league public-viewable")
+        print("    (Fantrax -> Commissioner -> League Setup -> Misc -> Publicly Viewable).")
+        print("  Option B: Copy your browser's Cookie header from a logged-in fantrax.com tab")
+        print("    into FANTRAX_COOKIE in your .env file.")
+        return 1
+
+    access_mode = "authenticated (cookie)" if cfg.fantrax_cookie else "public (no login needed!)"
+    print(f"Success! League is accessible via {access_mode}.\n")
+    print(f"Found {len(rosters)} teams:")
+    for team in rosters.values():
+        print(f"  - {team.team_name:<30} FANTRAX_TEAM_ID={team.team_id} ({len(team.entries)} players)")
+    print("\nCopy your FANTRAX_TEAM_ID (or FANTRAX_TEAM_NAME) into .env.")
+    return 0
+
+
+def cmd_lineup_check(
+    cfg: AppConfig,
+    fantrax: FantraxClient,
+    nba_stats: NBAStatsClient,
+    injuries_client: InjuryClient,
+    *,
+    period: int | None = None,
+    dry_run: bool = False,
+    always_notify: bool = False,
+) -> int:
+    league_id = _require_league_id(cfg)
+    roster = fantrax.find_team_roster(
+        league_id=league_id,
+        team_id=cfg.team_id,
+        team_name=cfg.team_name,
+        period=period,
+    )
+
+    season = cfg.analysis.resolved_season()
+    stats_by_name = nba_stats.get_recent_player_stats(
+        season=season,
+        last_n_games=cfg.analysis.lookback_games,
+    )
+    upcoming_games = nba_stats.get_upcoming_game_counts(
+        days=cfg.analysis.schedule_window_days,
+    )
+    injuries = injuries_client.get_nba_injuries()
+
+    result = analyze_lineup(
+        roster=roster,
+        stats_by_name=stats_by_name,
+        upcoming_games_by_team=upcoming_games,
+        injuries_by_name=injuries,
+        scoring=cfg.scoring,
+        analysis_config=cfg.analysis,
+    )
+    report = format_lineup_report(result)
+
+    if result.has_alerts or always_notify or dry_run:
+        notifier = build_notifier(cfg.notifications, dry_run=dry_run)
+        notifier.send(report)
+    else:
+        print(report)
+    return 0
+
+
+def cmd_injury_check(
+    cfg: AppConfig,
+    fantrax: FantraxClient,
+    injuries_client: InjuryClient,
+    *,
+    dry_run: bool = False,
+    alert_all_first_run: bool = False,
+) -> int:
+    league_id = _require_league_id(cfg)
+    roster = fantrax.find_team_roster(
+        league_id=league_id,
+        team_id=cfg.team_id,
+        team_name=cfg.team_name,
+    )
+    injuries = injuries_client.get_nba_injuries()
+    store = InjuryStateStore(cfg.injury_state_path)
+    changes = store.detect_changes(
+        roster=roster,
+        injuries_by_name=injuries,
+        alert_on_first_run=alert_all_first_run,
+        persist=not dry_run,
+    )
+
+    if not changes:
+        print(f"No new injury status changes for {roster.team_name}.")
+        return 0
+
+    message = format_injury_alert(roster.team_name, changes)
+    notifier = build_notifier(cfg.notifications, dry_run=dry_run)
+    notifier.send(message)
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    cfg = load_config(config_path=args.config, env_path=args.env)
+
+    try:
+        if args.command == "test-notify":
+            notifier = build_notifier(cfg.notifications, dry_run=False)
+            notifier.send(args.message)
+            print(f"Sent test notification via {cfg.notifications.channel}.")
+            return 0
+
+        fantrax = FantraxClient(cookie=cfg.fantrax_cookie)
+        if args.command == "doctor":
+            return cmd_doctor(cfg, fantrax)
+
+        injuries_client = InjuryClient()
+        if args.command == "injury-check":
+            return cmd_injury_check(
+                cfg,
+                fantrax,
+                injuries_client,
+                dry_run=args.dry_run,
+                alert_all_first_run=args.alert_all_first_run,
+            )
+
+        nba_stats = NBAStatsClient()
+        if args.command == "lineup-check":
+            return cmd_lineup_check(
+                cfg,
+                fantrax,
+                nba_stats,
+                injuries_client,
+                period=args.period,
+                dry_run=args.dry_run,
+                always_notify=args.always_notify,
+            )
+
+        if args.command == "run-all":
+            rc1 = cmd_lineup_check(
+                cfg,
+                fantrax,
+                nba_stats,
+                injuries_client,
+                period=args.period,
+                dry_run=args.dry_run,
+                always_notify=args.always_notify,
+            )
+            rc2 = cmd_injury_check(
+                cfg,
+                fantrax,
+                injuries_client,
+                dry_run=args.dry_run,
+            )
+            return rc1 or rc2
+
+    except (ValueError, FantraxAPIError, NotificationError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

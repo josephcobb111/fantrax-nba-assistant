@@ -1,0 +1,117 @@
+"""Persistent JSON state store for diffing NBA injury statuses without alert spam."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+from fantrax_nba_assistant.models import InjuryChange, InjuryReport, RosterStatus, TeamRoster
+from fantrax_nba_assistant.normalize import normalize_player_name
+
+HEALTHY_STATUS = "Healthy"
+
+
+class InjuryStateStore:
+    """Tracks each rostered player's last-seen injury status on disk."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+
+    def load(self) -> dict[str, dict[str, str]]:
+        if not self.path.exists():
+            return {}
+        with self.path.open("r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else {}
+
+    def save(self, state: dict[str, dict[str, str]]) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with self.path.open("w", encoding="utf-8") as fh:
+            json.dump(state, fh, indent=2, sort_keys=True)
+
+    def detect_changes(
+        self,
+        roster: TeamRoster,
+        injuries_by_name: dict[str, InjuryReport],
+        *,
+        alert_on_first_run: bool = False,
+        persist: bool = True,
+    ) -> list[InjuryChange]:
+        """Compare current injuries for `roster` against saved state and return changes."""
+        previous_state = self.load()
+        is_first_run = len(previous_state) == 0
+        next_state: dict[str, dict[str, str]] = {}
+        changes: list[InjuryChange] = []
+
+        for entry in roster.entries:
+            key = entry.player_id or normalize_player_name(entry.name)
+            injury = injuries_by_name.get(normalize_player_name(entry.name))
+            current_status = injury.status if injury else HEALTHY_STATUS
+            current_comment = injury.comment if injury else ""
+
+            next_state[key] = {
+                "name": entry.name,
+                "status": current_status,
+                "comment": current_comment,
+            }
+
+            if is_first_run:
+                # On initial seed, alert only on injured ACTIVE starters unless alert_on_first_run
+                if injury is not None and (
+                    alert_on_first_run or entry.roster_status == RosterStatus.ACTIVE
+                ):
+                    changes.append(
+                        InjuryChange(
+                            player_name=entry.name,
+                            nba_team=entry.nba_team or injury.nba_team,
+                            roster_status=entry.roster_status,
+                            previous_status=HEALTHY_STATUS,
+                            current_status=current_status,
+                            comment=current_comment,
+                            return_date=injury.return_date,
+                        )
+                    )
+                continue
+
+            prev = previous_state.get(key)
+            prev_status = prev.get("status", HEALTHY_STATUS) if prev else HEALTHY_STATUS
+            if prev_status.strip().lower() != current_status.strip().lower():
+                changes.append(
+                    InjuryChange(
+                        player_name=entry.name,
+                        nba_team=entry.nba_team or (injury.nba_team if injury else ""),
+                        roster_status=entry.roster_status,
+                        previous_status=prev_status,
+                        current_status=current_status,
+                        comment=current_comment,
+                        return_date=injury.return_date if injury else None,
+                    )
+                )
+
+        if persist:
+            self.save(next_state)
+
+        return changes
+
+
+def format_injury_alert(team_name: str, changes: list[InjuryChange]) -> str:
+    """Format injury status changes into a compact SMS/iMessage alert."""
+    lines = [f"NBA Injury Update ({team_name}):"]
+    for change in changes:
+        slot_tag = {
+            RosterStatus.ACTIVE: "STARTER",
+            RosterStatus.RESERVE: "BENCH",
+            RosterStatus.INJURED_RESERVE: "IR",
+        }.get(change.roster_status, change.roster_status.value)
+
+        line = (
+            f"- [{slot_tag}] {change.player_name} ({change.nba_team}): "
+            f"{change.previous_status} -> {change.current_status}"
+        )
+        if change.return_date:
+            line += f" (est. return {change.return_date})"
+        if change.comment:
+            snippet = change.comment if len(change.comment) <= 130 else change.comment[:127] + "..."
+            line += f"\n  {snippet}"
+        lines.append(line)
+    return "\n".join(lines)
