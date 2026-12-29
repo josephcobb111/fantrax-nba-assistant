@@ -62,7 +62,7 @@ def test_cli_doctor_lists_teams(tmp_path: Path, capsys):
     env_file.write_text("FANTRAX_LEAGUE_ID=lg123\n", encoding="utf-8")
 
     mock_fantrax = MagicMock()
-    mock_fantrax.get_team_rosters.return_value = {"team1": _sample_roster()}
+    mock_fantrax.list_teams.return_value = [("team1", "Bucket Getters")]
 
     with patch("fantrax_nba_assistant.cli.FantraxClient", return_value=mock_fantrax):
         rc = main(["--env", str(env_file), "doctor"])

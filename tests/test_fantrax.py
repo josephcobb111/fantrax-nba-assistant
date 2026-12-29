@@ -1,4 +1,4 @@
-"""Tests for Fantrax API client and player/roster normalization."""
+"""Tests for Fantrax API client (both fxea developer API and fxpa web API)."""
 
 from __future__ import annotations
 
@@ -35,10 +35,10 @@ def test_name_and_team_normalization():
     assert normalize_team_abbrev("BRK") == "BKN"
 
 
-def test_get_team_rosters_merges_player_ids():
+def test_get_team_rosters_fxea_merges_player_ids():
     session = MagicMock()
     session.headers = {}
-    session.get.side_effect = [
+    session.post.side_effect = [
         _mock_response(
             {
                 "period": 10,
@@ -71,7 +71,7 @@ def test_get_team_rosters_merges_player_ids():
         ),
     ]
 
-    client = FantraxClient(session=session)
+    client = FantraxClient(api_key="dev_key", session=session)
     rosters = client.get_team_rosters("league123")
     team = rosters["t1"]
 
@@ -88,22 +88,125 @@ def test_get_team_rosters_merges_player_ids():
     assert curry.nba_team == "GSW"
     assert curry.eligible_positions == ("PG", "SG")
     assert curry.roster_status == RosterStatus.RESERVE
+    assert session.post.call_args_list[0].kwargs["json"] == {"leagueId": "league123", "apiKey": "dev_key"}
 
 
-def test_private_league_raises_auth_error():
+def test_fxpa_not_logged_in_raises_auth_error():
     session = MagicMock()
     session.headers = {}
-    session.get.return_value = _mock_response({"error": "NotLoggedIn: league is private"})
+    session.post.return_value = _mock_response(
+        {
+            "pageError": {"onScreen": False, "code": "WARNING_NOT_LOGGED_IN", "forceReload": False},
+            "responses": [{"pageError": {"code": "WARNING_NOT_LOGGED_IN"}}],
+        }
+    )
 
     client = FantraxClient(session=session)
-    with pytest.raises(FantraxAuthError):
-        client.get_team_rosters("private_league")
+    assert client.uses_web_api
+    with pytest.raises(FantraxAuthError, match="WARNING_NOT_LOGGED_IN"):
+        client.list_teams("vleltsk2mvbnh0ay")
+
+
+def test_fxpa_list_teams_and_get_roster():
+    session = MagicMock()
+    session.headers = {}
+    session.post.side_effect = [
+        # list_teams call
+        _mock_response(
+            {
+                "responses": [
+                    {
+                        "data": {
+                            "fantasyTeams": [
+                                {"id": "t1", "name": "Splash Bros"},
+                                {"id": "t2", "name": "Lob City"},
+                            ]
+                        }
+                    }
+                ]
+            }
+        ),
+        # get_team_roster_fxpa batched call
+        _mock_response(
+            {
+                "responses": [
+                    {
+                        "data": {
+                            "positionMap": {
+                                "101": {"shortName": "PG"},
+                                "102": {"shortName": "SG"},
+                                "999": {"shortName": "Res"},
+                            }
+                        }
+                    },
+                    {
+                        "data": {
+                            "allObjs": {
+                                "1": {"name": "Active"},
+                                "2": {"name": "Reserve"},
+                                "3": {"name": "Inj Res"},
+                            }
+                        }
+                    },
+                    {
+                        "data": {
+                            "displayedSelections": {"displayedPeriod": "12"},
+                            "tables": [
+                                {
+                                    "rows": [
+                                        {
+                                            "posId": "101",
+                                            "statusId": "1",
+                                            "scorer": {
+                                                "scorerId": "p1",
+                                                "name": "Stephen Curry",
+                                                "teamShortName": "GS",
+                                                "posShortNames": "PG,SG",
+                                            },
+                                        },
+                                        {
+                                            "posId": "999",
+                                            "statusId": "2",
+                                            "scorer": {
+                                                "scorerId": "p2",
+                                                "name": "Tyrese Maxey",
+                                                "teamShortName": "PHI",
+                                                "posShortNames": "PG,SG",
+                                            },
+                                        },
+                                    ]
+                                }
+                            ],
+                        }
+                    },
+                ]
+            }
+        ),
+    ]
+
+    client = FantraxClient(cookie="JSESSIONID=abc", session=session)
+    roster = client.find_team_roster("vleltsk2mvbnh0ay", team_name="splash")
+
+    assert roster.team_id == "t1"
+    assert roster.team_name == "Splash Bros"
+    assert roster.period == 12
+    assert len(roster.entries) == 2
+
+    curry, maxey = roster.entries
+    assert curry.name == "Stephen Curry"
+    assert curry.nba_team == "GSW"
+    assert curry.slot_position == "PG"
+    assert curry.roster_status == RosterStatus.ACTIVE
+    assert curry.eligible_positions == ("PG", "SG")
+
+    assert maxey.name == "Tyrese Maxey"
+    assert maxey.roster_status == RosterStatus.RESERVE
 
 
 def test_missing_api_key_warning_dict_raises_auth_error():
     session = MagicMock()
     session.headers = {}
-    session.get.return_value = _mock_response(
+    session.post.return_value = _mock_response(
         {
             "error": {
                 "onScreen": False,
@@ -113,54 +216,15 @@ def test_missing_api_key_warning_dict_raises_auth_error():
         }
     )
 
-    client = FantraxClient(session=session)
+    client = FantraxClient(api_key="invalid_key", session=session)
     with pytest.raises(FantraxAuthError, match="requires an API key"):
         client.get_team_rosters("league123")
-
-
-def test_api_key_uses_post_json_payload():
-    session = MagicMock()
-    session.headers = {}
-    session.post.side_effect = [
-        _mock_response({"period": 10, "rosters": {"t1": {"teamName": "Squad", "rosterItems": []}}}),
-        _mock_response({}),
-    ]
-
-    client = FantraxClient(api_key="my_secret_key", session=session)
-    rosters = client.get_team_rosters("league123")
-    assert "t1" in rosters
-    first_call_kwargs = session.post.call_args_list[0].kwargs
-    assert first_call_kwargs["json"] == {"leagueId": "league123", "apiKey": "my_secret_key"}
-
-
-def test_find_team_roster_by_name():
-    session = MagicMock()
-    session.headers = {}
-    session.get.side_effect = [
-        _mock_response(
-            {
-                "period": 5,
-                "rosters": {
-                    "t1": {"teamName": "Splash Bros", "rosterItems": []},
-                    "t2": {"teamName": "Lob City", "rosterItems": []},
-                },
-            }
-        ),
-        _mock_response({}),
-    ]
-
-    client = FantraxClient(session=session)
-    roster = client.find_team_roster("lg1", team_name="splash")
-    assert roster.team_id == "t1"
 
 
 def test_find_team_roster_missing_raises():
     session = MagicMock()
     session.headers = {}
-    session.get.side_effect = [
-        _mock_response({"rosters": {"t1": {"teamName": "Splash Bros", "rosterItems": []}}}),
-        _mock_response({}),
-    ]
-    client = FantraxClient(session=session)
+    session.post.return_value = _mock_response({"responses": [{"data": {"fantasyTeams": [{"id": "t1", "name": "Splash Bros"}]}}]})
+    client = FantraxClient(cookie="JSESSIONID=abc", session=session)
     with pytest.raises(FantraxAPIError):
         client.find_team_roster("lg1", team_name="nonexistent")

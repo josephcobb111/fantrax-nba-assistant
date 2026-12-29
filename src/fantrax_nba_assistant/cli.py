@@ -97,32 +97,36 @@ def _require_league_id(cfg: AppConfig) -> str:
 def cmd_doctor(cfg: AppConfig, fantrax: FantraxClient) -> int:
     """Verify Fantrax league access (public vs private) and print team IDs."""
     league_id = _require_league_id(cfg)
-    print(f"Checking Fantrax access for league '{league_id}'...")
+    mode_label = "developer API (fxea)" if cfg.api_key else "web API (fxpa/req)"
+    print(f"Checking Fantrax access for league '{league_id}' via {mode_label}...")
     try:
-        rosters = fantrax.get_team_rosters(league_id=league_id)
+        teams = fantrax.list_teams(league_id=league_id)
     except FantraxAuthError as exc:
         print(f"\n[AUTH REQUIRED] {exc}")
         print("\nNext steps:")
         if "api key" in str(exc).lower():
             print("  1. Request a free API key at https://www.fantrax.com/developer")
-            print("  2. Add FANTRAX_API_KEY=<your_key> to your .env file and re-run `fantrax-nba doctor`.")
+            print("  2. Add FANTRAX_API_KEY=<your_key> to your .env file, OR remove it to use cookie auth.")
         else:
-            print("  Option A (easiest): Ask your commissioner to make the league public-viewable")
-            print("    (Fantrax -> Commissioner -> League Setup -> Misc -> Publicly Viewable).")
-            print("  Option B: Copy your browser's Cookie header from a logged-in fantrax.com tab")
-            print("    into FANTRAX_COOKIE in your .env file.")
+            print("  Option A (fastest — works right now):")
+            print("    1. Open your league in Chrome/Safari while logged into fantrax.com.")
+            print("    2. Open DevTools -> Network tab -> click any 'req?leagueId=...' request.")
+            print("    3. Copy the full 'Cookie' request header value into FANTRAX_COOKIE=... in .env.")
+            print("  Option B (if you get a developer key):")
+            print("    Request a key at https://www.fantrax.com/developer and set FANTRAX_API_KEY in .env.")
         return 1
 
     access_parts = []
     if cfg.api_key:
-        access_parts.append("API key")
-    if cfg.fantrax_cookie:
-        access_parts.append("session cookie")
-    access_mode = " + ".join(access_parts) if access_parts else "public (no login needed!)"
-    print(f"Success! League is accessible via {access_mode}.\n")
-    print(f"Found {len(rosters)} teams:")
-    for team in rosters.values():
-        print(f"  - {team.team_name:<30} FANTRAX_TEAM_ID={team.team_id} ({len(team.entries)} players)")
+        access_parts.append("API key (fxea)")
+    elif cfg.fantrax_cookie:
+        access_parts.append("session cookie (fxpa/req)")
+    else:
+        access_parts.append("public web API (fxpa/req)")
+    print(f"Success! League is accessible via {' + '.join(access_parts)}.\n")
+    print(f"Found {len(teams)} teams:")
+    for tid, tname in teams:
+        print(f"  - {tname:<30} FANTRAX_TEAM_ID={tid}")
     print("\nCopy your FANTRAX_TEAM_ID (or FANTRAX_TEAM_NAME) into .env.")
     return 0
 

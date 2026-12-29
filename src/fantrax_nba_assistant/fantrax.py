@@ -1,4 +1,4 @@
-"""Client for Fantrax public/beta REST API (fxea/general) with optional cookie auth."""
+"""Client for Fantrax API supporting both developer API keys (fxea) and web cookies (fxpa)."""
 
 from __future__ import annotations
 
@@ -10,6 +10,14 @@ from fantrax_nba_assistant.models import PlayerInfo, RosterEntry, RosterStatus, 
 from fantrax_nba_assistant.normalize import format_display_name, normalize_team_abbrev, parse_positions
 
 FANTRAX_BASE_URL = "https://www.fantrax.com/fxea/general"
+FANTRAX_FXPA_URL = "https://www.fantrax.com/fxpa/req"
+
+_DEFAULT_STATUS_ID_MAP: dict[str, RosterStatus] = {
+    "1": RosterStatus.ACTIVE,
+    "2": RosterStatus.RESERVE,
+    "3": RosterStatus.INJURED_RESERVE,
+    "4": RosterStatus.MINORS,
+}
 
 
 class FantraxAPIError(RuntimeError):
@@ -21,7 +29,12 @@ class FantraxAuthError(FantraxAPIError):
 
 
 class FantraxClient:
-    """Read-only Fantrax API client for NBA fantasy leagues."""
+    """Read-only Fantrax API client for NBA fantasy leagues.
+
+    Uses the official ``fxea/general`` API when ``api_key`` is configured, and
+    automatically falls back to Fantrax's web-app ``fxpa/req`` endpoint (using
+    ``cookie`` for private leagues) when no developer API key is provided.
+    """
 
     def __init__(
         self,
@@ -31,12 +44,22 @@ class FantraxClient:
         session: requests.Session | None = None,
     ) -> None:
         self.api_key = api_key.strip()
+        self.cookie = cookie.strip()
         self.timeout = timeout
         self.session = session or requests.Session()
         self.session.headers.setdefault("Accept", "application/json")
         self.session.headers.setdefault("User-Agent", "fantrax-nba-assistant/0.1")
-        if cookie:
-            self.session.headers["Cookie"] = cookie
+        if self.cookie:
+            self.session.headers["Cookie"] = self.cookie
+
+    @property
+    def uses_web_api(self) -> bool:
+        """Return True when using Fantrax's internal fxpa/req endpoint instead of an API key."""
+        return not bool(self.api_key)
+
+    # ------------------------------------------------------------------
+    # Official Developer API (fxea/general)
+    # ------------------------------------------------------------------
 
     def _get(self, endpoint: str, params: dict[str, Any]) -> Any:
         url = f"{FANTRAX_BASE_URL}/{endpoint}"
@@ -85,8 +108,76 @@ class FantraxClient:
 
         return payload
 
+    # ------------------------------------------------------------------
+    # Web App RPC API (fxpa/req) — no developer API key required
+    # ------------------------------------------------------------------
+
+    def _fxpa_request(self, league_id: str, methods: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Send one or more RPC method calls to Fantrax's /fxpa/req endpoint."""
+        msgs = []
+        for method_spec in methods:
+            data: dict[str, Any] = {"leagueId": league_id}
+            for key, val in (method_spec.get("data") or {}).items():
+                if val is not None:
+                    data[key] = str(val) if not isinstance(val, bool) else val
+            msgs.append({"method": method_spec["method"], "data": data})
+
+        try:
+            resp = self.session.post(
+                FANTRAX_FXPA_URL,
+                params={"leagueId": league_id},
+                json={"msgs": msgs},
+                timeout=self.timeout,
+            )
+        except requests.RequestException as exc:
+            raise FantraxAPIError(f"Network error calling Fantrax fxpa/req: {exc}") from exc
+
+        if resp.status_code in {401, 403}:
+            raise FantraxAuthError(f"Fantrax denied access (HTTP {resp.status_code}). Refresh FANTRAX_COOKIE in .env.")
+        if not resp.ok:
+            raise FantraxAPIError(f"Fantrax fxpa/req returned HTTP {resp.status_code}: {resp.text[:250]}")
+
+        try:
+            payload = resp.json()
+        except ValueError as exc:
+            raise FantraxAPIError(f"Fantrax fxpa/req returned non-JSON response: {resp.text[:200]}") from exc
+
+        if isinstance(payload, dict) and payload.get("pageError"):
+            self._raise_fxpa_page_error(payload["pageError"])
+
+        responses = payload.get("responses") if isinstance(payload, dict) else None
+        if not isinstance(responses, list) or len(responses) < len(methods):
+            raise FantraxAPIError(f"Unexpected Fantrax fxpa/req response shape: {str(payload)[:250]}")
+
+        results: list[dict[str, Any]] = []
+        for item in responses:
+            if isinstance(item, dict) and item.get("pageError"):
+                self._raise_fxpa_page_error(item["pageError"])
+            data_obj = item.get("data") if isinstance(item, dict) else None
+            results.append(data_obj if isinstance(data_obj, dict) else {})
+        return results
+
+    @staticmethod
+    def _raise_fxpa_page_error(page_error: Any) -> None:
+        if isinstance(page_error, dict):
+            code = str(page_error.get("code") or "").upper()
+            title = str(page_error.get("title") or page_error.get("message") or code or page_error)
+            if code in {"WARNING_NOT_LOGGED_IN", "NOT_LOGGED_IN"}:
+                raise FantraxAuthError(
+                    "Fantrax reports WARNING_NOT_LOGGED_IN: this league is private. "
+                    "Set FANTRAX_COOKIE in .env from a logged-in fantrax.com browser session."
+                )
+            if code == "NOT_MEMBER_OF_LEAGUE":
+                raise FantraxAuthError("Fantrax reports NOT_MEMBER_OF_LEAGUE: the logged-in FANTRAX_COOKIE account is not in this league.")
+            raise FantraxAPIError(f"Fantrax fxpa/req error ({code}): {title}")
+        raise FantraxAPIError(f"Fantrax fxpa/req error: {page_error}")
+
+    # ------------------------------------------------------------------
+    # High-level League & Roster Operations
+    # ------------------------------------------------------------------
+
     def get_nba_players(self) -> dict[str, PlayerInfo]:
-        """Fetch master NBA player directory keyed by Fantrax player ID."""
+        """Fetch master NBA player directory keyed by Fantrax player ID (fxea API)."""
         payload = self._get("getPlayerIds", {"sport": "NBA"})
         raw_players = payload.get("players", payload) if isinstance(payload, dict) else {}
         players: dict[str, PlayerInfo] = {}
@@ -110,8 +201,22 @@ class FantraxClient:
 
     def get_league_info(self, league_id: str) -> dict[str, Any]:
         """Fetch league configuration, team metadata, and schedules."""
+        if self.uses_web_api:
+            return self._fxpa_request(league_id, [{"method": "getFantasyLeagueInfo"}])[0]
         payload = self._get("getLeagueInfo", {"leagueId": league_id})
         return payload if isinstance(payload, dict) else {}
+
+    def list_teams(self, league_id: str) -> list[tuple[str, str]]:
+        """Return a list of (team_id, team_name) tuples for all teams in the league."""
+        if self.uses_web_api:
+            roster_info = self._fxpa_request(
+                league_id,
+                [{"method": "getTeamRosterInfo", "data": {"view": "STATS"}}],
+            )[0]
+            return _extract_fxpa_teams(roster_info)
+
+        rosters = self.get_team_rosters(league_id=league_id)
+        return [(team.team_id, team.team_name) for team in rosters.values()]
 
     def get_team_rosters(
         self,
@@ -119,7 +224,13 @@ class FantraxClient:
         period: int | None = None,
         players_by_id: dict[str, PlayerInfo] | None = None,
     ) -> dict[str, TeamRoster]:
-        """Fetch rosters for all teams in the league, enriched with player names and teams."""
+        """Fetch rosters for all teams in the league."""
+        if self.uses_web_api:
+            teams = self.list_teams(league_id)
+            return {
+                tid: self.get_team_roster_fxpa(league_id=league_id, team_id=tid, team_name=tname, period=period) for tid, tname in teams
+            }
+
         params: dict[str, Any] = {"leagueId": league_id}
         if period is not None:
             params["period"] = period
@@ -172,6 +283,105 @@ class FantraxClient:
 
         return team_rosters
 
+    def get_team_roster_fxpa(
+        self,
+        league_id: str,
+        team_id: str,
+        team_name: str = "",
+        period: int | None = None,
+    ) -> TeamRoster:
+        """Fetch a single team's roster via Fantrax's /fxpa/req web endpoint."""
+        roster_data_args: dict[str, Any] = {"teamId": team_id, "view": "STATS"}
+        if period is not None:
+            roster_data_args["period"] = period
+
+        league_info, status_ref, roster_info = self._fxpa_request(
+            league_id,
+            [
+                {"method": "getFantasyLeagueInfo"},
+                {"method": "getRefObject", "data": {"type": "FantasyItemStatus"}},
+                {"method": "getTeamRosterInfo", "data": roster_data_args},
+            ],
+        )
+
+        # Build posId -> shortName lookup
+        position_map: dict[str, str] = {}
+        for pos_id, pos_obj in (league_info.get("positionMap") or {}).items():
+            if isinstance(pos_obj, dict):
+                short = str(pos_obj.get("shortName") or pos_obj.get("name") or pos_id).strip().upper()
+                position_map[str(pos_id)] = short
+
+        # Build statusId -> RosterStatus lookup
+        status_map: dict[str, RosterStatus] = dict(_DEFAULT_STATUS_ID_MAP)
+        for status_id, status_obj in (status_ref.get("allObjs") or {}).items():
+            if isinstance(status_obj, dict) and status_obj.get("name"):
+                parsed_status = RosterStatus.from_raw(str(status_obj["name"]))
+                if parsed_status != RosterStatus.UNKNOWN:
+                    status_map[str(status_id)] = parsed_status
+
+        resolved_name = team_name
+        if not resolved_name:
+            teams_lookup = dict(_extract_fxpa_teams(roster_info))
+            resolved_name = teams_lookup.get(team_id, team_id)
+
+        displayed = roster_info.get("displayedSelections") or {}
+        resolved_period = _safe_int(displayed.get("displayedPeriod")) or period
+
+        entries: list[RosterEntry] = []
+        for table in roster_info.get("tables") or []:
+            if not isinstance(table, dict):
+                continue
+            for row in table.get("rows") or []:
+                if not isinstance(row, dict):
+                    continue
+                scorer = row.get("scorer")
+                if not isinstance(scorer, dict):
+                    continue
+
+                pid = str(scorer.get("scorerId") or row.get("rowId") or "")
+                raw_name = str(scorer.get("name") or "")
+                name = format_display_name(raw_name) if raw_name else f"Unknown ({pid})"
+                nba_team = normalize_team_abbrev(scorer.get("teamShortName") or scorer.get("teamName"))
+
+                pos_id = str(row.get("posId") or "")
+                slot_pos = position_map.get(pos_id, str(row.get("pos") or pos_id).strip().upper())
+
+                raw_pos_short = scorer.get("posShortNames") or scorer.get("posCode")
+                eligible = parse_positions(raw_pos_short)
+                if not eligible and isinstance(scorer.get("posIdsNoFlex"), list):
+                    eligible = tuple(position_map[str(p)] for p in scorer["posIdsNoFlex"] if str(p) in position_map)
+
+                status_id = str(row.get("statusId") or "")
+                if status_id in status_map:
+                    roster_status = status_map[status_id]
+                else:
+                    roster_status = RosterStatus.from_raw(row.get("status"))
+                if roster_status == RosterStatus.UNKNOWN:
+                    if slot_pos in {"RES", "BENCH", "BN"}:
+                        roster_status = RosterStatus.RESERVE
+                    elif slot_pos in {"IR", "IL", "INJ"}:
+                        roster_status = RosterStatus.INJURED_RESERVE
+                    else:
+                        roster_status = RosterStatus.ACTIVE
+
+                entries.append(
+                    RosterEntry(
+                        player_id=pid,
+                        name=name,
+                        nba_team=nba_team,
+                        slot_position=slot_pos,
+                        eligible_positions=eligible,
+                        roster_status=roster_status,
+                    )
+                )
+
+        return TeamRoster(
+            team_id=team_id,
+            team_name=resolved_name,
+            period=resolved_period,
+            entries=entries,
+        )
+
     def find_team_roster(
         self,
         league_id: str,
@@ -180,29 +390,66 @@ class FantraxClient:
         period: int | None = None,
     ) -> TeamRoster:
         """Locate a single team's roster by exact team_id or case-insensitive team_name match."""
+        if self.uses_web_api:
+            teams = self.list_teams(league_id)
+            if not teams:
+                raise FantraxAPIError(f"No teams returned for league '{league_id}'.")
+            resolved_id, resolved_name = _resolve_team_choice(teams, league_id, team_id=team_id, team_name=team_name)
+            return self.get_team_roster_fxpa(
+                league_id=league_id,
+                team_id=resolved_id,
+                team_name=resolved_name,
+                period=period,
+            )
+
         rosters = self.get_team_rosters(league_id=league_id, period=period)
         if not rosters:
             raise FantraxAPIError(f"No rosters returned for league '{league_id}'.")
+        teams = [(r.team_id, r.team_name) for r in rosters.values()]
+        resolved_id, _ = _resolve_team_choice(teams, league_id, team_id=team_id, team_name=team_name)
+        return rosters[resolved_id]
 
-        if team_id:
-            if team_id in rosters:
-                return rosters[team_id]
-            available = ", ".join(f"{r.team_name} ({r.team_id})" for r in rosters.values())
-            raise FantraxAPIError(f"Team ID '{team_id}' not found in league '{league_id}'. Available: {available}")
 
-        if team_name:
-            needle = team_name.strip().lower()
-            matches = [r for r in rosters.values() if needle in r.team_name.lower()]
-            if len(matches) == 1:
-                return matches[0]
-            if len(matches) > 1:
-                names = ", ".join(f"{r.team_name} ({r.team_id})" for r in matches)
-                raise FantraxAPIError(f"Team name '{team_name}' matched multiple teams: {names}. " "Set FANTRAX_TEAM_ID instead.")
-            available = ", ".join(f"{r.team_name} ({r.team_id})" for r in rosters.values())
-            raise FantraxAPIError(f"Team name '{team_name}' not found. Available teams: {available}")
+def _extract_fxpa_teams(roster_info: dict[str, Any]) -> list[tuple[str, str]]:
+    """Extract (team_id, team_name) pairs from a Fantrax fxpa fantasyTeams structure."""
+    raw_teams = roster_info.get("fantasyTeams") or roster_info.get("fantasyTeamInfo") or []
+    teams: list[tuple[str, str]] = []
+    if isinstance(raw_teams, list):
+        for item in raw_teams:
+            if isinstance(item, dict) and item.get("id"):
+                teams.append((str(item["id"]), str(item.get("name") or item["id"])))
+    elif isinstance(raw_teams, dict):
+        for tid, item in raw_teams.items():
+            if isinstance(item, dict):
+                teams.append((str(item.get("id") or tid), str(item.get("name") or tid)))
+    return teams
 
-        available = ", ".join(f"{r.team_name} ({r.team_id})" for r in rosters.values())
-        raise FantraxAPIError(f"Neither FANTRAX_TEAM_ID nor FANTRAX_TEAM_NAME is set. Available teams: {available}")
+
+def _resolve_team_choice(
+    teams: list[tuple[str, str]],
+    league_id: str,
+    *,
+    team_id: str,
+    team_name: str,
+) -> tuple[str, str]:
+    available = ", ".join(f"{name} ({tid})" for tid, name in teams)
+    if team_id:
+        for tid, name in teams:
+            if tid == team_id:
+                return tid, name
+        raise FantraxAPIError(f"Team ID '{team_id}' not found in league '{league_id}'. Available: {available}")
+
+    if team_name:
+        needle = team_name.strip().lower()
+        matches = [(tid, name) for tid, name in teams if needle in name.lower()]
+        if len(matches) == 1:
+            return matches[0]
+        if len(matches) > 1:
+            names = ", ".join(f"{name} ({tid})" for tid, name in matches)
+            raise FantraxAPIError(f"Team name '{team_name}' matched multiple teams: {names}. Set FANTRAX_TEAM_ID instead.")
+        raise FantraxAPIError(f"Team name '{team_name}' not found. Available teams: {available}")
+
+    raise FantraxAPIError(f"Neither FANTRAX_TEAM_ID nor FANTRAX_TEAM_NAME is set. Available teams: {available}")
 
 
 def _safe_int(value: Any) -> int | None:
