@@ -16,6 +16,7 @@ from fantrax_nba_assistant.normalize import normalize_player_name, parse_positio
 from fantrax_nba_assistant.notifier import NotificationError, build_notifier
 from fantrax_nba_assistant.season_sim import MatchupPeriod, format_season_sim_report, parse_standings, simulate_remaining_season
 from fantrax_nba_assistant.state import AuthAlertState, InjuryStateStore, format_injury_alert
+from fantrax_nba_assistant.streaming import find_streaming_targets, format_stream_finder_report
 from fantrax_nba_assistant.trade import evaluate_trade, format_trade_report
 
 
@@ -173,6 +174,62 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=None,
         help="Optional override for first remaining scoring period to simulate",
+    )
+    p_sim.add_argument(
+        "--model-streaming",
+        action="store_true",
+        help="Fold estimated weekly waiver-streaming lift (from league claim history) into projected team scores",
+    )
+
+    # stream-finder
+    p_str = subparsers.add_parser(
+        "stream-finder",
+        help="Find the best available waiver streamers for your exact open active slots this matchup week",
+    )
+    p_str.add_argument(
+        "--period",
+        type=int,
+        default=None,
+        help="Target Fantrax matchup scoring period (default: remaining days of current period)",
+    )
+    p_str.add_argument(
+        "--days",
+        type=int,
+        default=None,
+        help="Override target window with next N calendar days starting today",
+    )
+    p_str.add_argument(
+        "--drop",
+        default="",
+        help="Player on your roster to drop for the streaming slot (default: lowest-marginal player)",
+    )
+    p_str.add_argument(
+        "--pos",
+        default="",
+        help="Filter waiver candidates to a specific position (e.g. G, F, C)",
+    )
+    p_str.add_argument(
+        "--adds",
+        type=int,
+        default=2,
+        help="Max sequential waiver adds for the 1-slot streaming chain (default: 2)",
+    )
+    p_str.add_argument(
+        "--top",
+        type=int,
+        default=15,
+        help="Number of top single-add streamers to display (default: 15)",
+    )
+    p_str.add_argument(
+        "--fppg-source",
+        choices=["recent", "season", "blended"],
+        default="recent",
+        help="Projection basis: recent (L14, default), season, or blended",
+    )
+    p_str.add_argument(
+        "--include-dtd",
+        action="store_true",
+        help="Include Day-To-Day / Questionable free agents in candidate pool",
     )
 
     # run-all
@@ -621,6 +678,7 @@ def cmd_season_sim(
     close_margin: float = 50.0,
     drop: str = "",
     start_period: int | None = None,
+    model_streaming: bool = False,
 ) -> int:
     """Simulate all remaining regular-season matchups, standings, and upgrade sensitivity."""
     from datetime import date
@@ -705,6 +763,14 @@ def cmd_season_sim(
     injuries = injuries_client.get_nba_injuries()
     schedule_by_date = nba_stats.get_season_schedule_by_date(start_date=min_date, end_date=max_date)
 
+    claim_history: list[dict] = []
+    if cfg.fantrax_cookie:
+        try:
+            fxpa_client = FantraxClient(cookie=cfg.fantrax_cookie)
+            claim_history = fxpa_client.get_claim_history(league_id)
+        except (FantraxAuthError, FantraxAPIError) as exc:
+            print(f"Note: skipping league streaming history ({exc})", file=sys.stderr)
+
     drop_list = [p.strip() for p in drop.split(",") if p.strip()]
     result = simulate_remaining_season(
         my_team_id=my_team_id,
@@ -722,8 +788,122 @@ def cmd_season_sim(
         close_margin_threshold=close_margin,
         drop_queries=drop_list,
         today=today,
+        claim_history=claim_history or None,
+        model_streaming=model_streaming,
     )
     print(format_season_sim_report(result))
+    return 0
+
+
+def cmd_stream_finder(
+    cfg: AppConfig,
+    fantrax: FantraxClient,
+    nba_stats: NBAStatsClient,
+    injuries_client: InjuryClient,
+    *,
+    period: int | None = None,
+    days: int | None = None,
+    drop: str = "",
+    pos: str = "",
+    adds: int = 2,
+    top: int = 15,
+    fppg_source: str = "recent",
+    include_dtd: bool = False,
+) -> int:
+    """Identify optimal waiver-wire streamers for your exact open active slots."""
+    from datetime import date, timedelta
+
+    league_id = _require_league_id(cfg)
+    league_info = fantrax.get_league_info(league_id) if not fantrax.uses_web_api else None
+    players_by_id = fantrax.get_nba_players() if not fantrax.uses_web_api else None
+
+    active_limits: dict[str, int] = {}
+    player_positions_by_name: dict[str, tuple[str, ...]] = {}
+    if isinstance(league_info, dict):
+        roster_info = league_info.get("rosterInfo") or {}
+        for pos_name, rule in (roster_info.get("positionConstraints") or {}).items():
+            if isinstance(rule, dict) and rule.get("maxActive") is not None:
+                active_limits[str(pos_name).upper()] = int(rule["maxActive"])
+        if players_by_id:
+            p_info = league_info.get("playerInfo") or {}
+            for pid, p_meta in players_by_id.items():
+                key = normalize_player_name(p_meta.name)
+                league_p = p_info.get(pid) if isinstance(p_info, dict) else None
+                if isinstance(league_p, dict) and league_p.get("eligiblePos"):
+                    player_positions_by_name[key] = parse_positions(league_p.get("eligiblePos"))
+                elif p_meta.positions:
+                    player_positions_by_name[key] = p_meta.positions
+
+    all_rosters = fantrax.get_team_rosters(
+        league_id=league_id,
+        players_by_id=players_by_id,
+        league_info=league_info,
+    )
+    my_team_id = cfg.team_id
+    if not my_team_id and cfg.team_name:
+        needle = cfg.team_name.strip().lower()
+        matches = [r.team_id for r in all_rosters.values() if needle in r.team_name.lower()]
+        if len(matches) == 1:
+            my_team_id = matches[0]
+    if my_team_id not in all_rosters:
+        raise FantraxAPIError(f"Could not locate team '{cfg.team_id or cfg.team_name}' in league '{league_id}'.")
+
+    today = date.today()
+    window_days: list[date] = []
+    window_label = ""
+    if days is not None and days > 0:
+        window_days = [today + timedelta(days=offset) for offset in range(days)]
+    elif isinstance(league_info, dict):
+        scoring_periods = parse_fxea_scoring_periods(league_info)
+        chosen_period: int | None = period
+        if chosen_period is None:
+            for p_num, (start_d, end_d) in sorted(scoring_periods.items()):
+                if start_d <= today < end_d:
+                    chosen_period = p_num
+                    break
+            if chosen_period is None:
+                for p_num, (start_d, _) in sorted(scoring_periods.items()):
+                    if start_d >= today:
+                        chosen_period = p_num
+                        break
+        if chosen_period is not None and chosen_period in scoring_periods:
+            start_d, end_d = scoring_periods[chosen_period]
+            eff_start = max(start_d, today) if period is None else start_d
+            n_days = max(1, (end_d - eff_start).days)
+            window_days = [eff_start + timedelta(days=offset) for offset in range(n_days)]
+            last_d = window_days[-1]
+            window_label = f"P{chosen_period}: {eff_start.strftime('%b')} {eff_start.day}-{last_d.strftime('%b')} {last_d.day}"
+
+    if not window_days:
+        window_days = [today + timedelta(days=offset) for offset in range(7)]
+
+    season = cfg.analysis.resolved_season()
+    stats_by_name = nba_stats.get_recent_player_stats(
+        season=season,
+        last_n_games=cfg.analysis.lookback_games,
+        scoring=cfg.scoring,
+    )
+    injuries = injuries_client.get_nba_injuries()
+    schedule_by_date = nba_stats.get_season_schedule_by_date(start_date=window_days[0], end_date=window_days[-1])
+
+    result = find_streaming_targets(
+        my_roster=all_rosters[my_team_id],
+        all_rosters=all_rosters,
+        stats_by_name=stats_by_name,
+        injuries_by_name=injuries,
+        schedule_by_date=schedule_by_date,
+        window_days=window_days,
+        window_label=window_label,
+        active_limits=active_limits or None,
+        player_positions_by_name=player_positions_by_name,
+        drop_query=drop,
+        position_filter=pos,
+        fppg_source=fppg_source,
+        max_adds=adds,
+        top=top,
+        include_dtd=include_dtd,
+    )
+    print(format_stream_finder_report(result))
     return 0
 
 
@@ -805,6 +985,23 @@ def main(argv: list[str] | None = None) -> int:
                 close_margin=args.close_margin,
                 drop=args.drop,
                 start_period=args.start_period,
+                model_streaming=args.model_streaming,
+            )
+
+        if args.command == "stream-finder":
+            return cmd_stream_finder(
+                cfg,
+                fantrax,
+                nba_stats,
+                injuries_client,
+                period=args.period,
+                days=args.days,
+                drop=args.drop,
+                pos=args.pos,
+                adds=args.adds,
+                top=args.top,
+                fppg_source=args.fppg_source,
+                include_dtd=args.include_dtd,
             )
 
         if args.command == "lineup-check":

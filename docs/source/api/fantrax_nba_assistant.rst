@@ -24,4 +24,5 @@ Submodules
    fantrax_nba_assistant.notifier
    fantrax_nba_assistant.season_sim
    fantrax_nba_assistant.state
+   fantrax_nba_assistant.streaming
    fantrax_nba_assistant.trade

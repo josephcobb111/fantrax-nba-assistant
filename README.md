@@ -11,7 +11,8 @@ A Python CLI and analytics assistant for **Fantrax Fantasy Basketball (NBA) Poin
 4. **Computes player mean, median (50th percentile), floor, ceiling, and volatility** (`volatility`) across the NBA or filtered to your roster, with optional CSV export.
 5. **Evaluates proposed trades** (`trade-check`) using your league's exact scoring (season/recent averages and 50th-percentile medians), volatility, injury risk, positional impact, real waiver-wire pickup or drop suggestions for uneven deals (e.g., 3-for-2 or 2-for-1), and strict-upgrade counter-offer suggestions (`--counters`).
 6. **Simulates multi-week positional roster balance** (`balance-check`) using a return-date-aware optimal daily lineup solver to quantify bench overflow (FP/week left on the table), leave-one-out marginal player value, IR activation/drop timelines, and counterfactual position-rebalance gains (including the breakeven FP/G "positional tax" and best available waiver swap).
-7. **Simulates remaining regular-season matchups & playoff race** (`season-sim`) across all teams with ESPN injury return dates, optimal daily lineups, H2H + League Median projections, win probabilities, projected final standings, and roster-upgrade sensitivity (`+10` to `+100 FP/wk`).
+7. **Simulates remaining regular-season matchups & playoff race** (`season-sim`) across all teams with ESPN injury return dates, optimal daily lineups, H2H + League Median projections, win probabilities, projected final standings & biggest movers, league streaming activity profiles (with optional `--model-streaming` lift), and roster-upgrade sensitivity (`+10` to `+100 FP/wk`).
+8. **Optimizes weekly waiver-wire streaming** (`stream-finder`) by mapping your exact open active slot-days (`4G / 4F / 2C`), ranking healthy free agents by **net usable points added** (filtering out players who would be stranded on heavy NBA nights), and computing an exact dynamic-programming **1-slot multi-add streaming chain** (`--adds`).
 
 > **Note:** Fantrax's API is read-only, so this assistant advises and alerts you while you make the final roster moves in the Fantrax app/site.
 
@@ -87,8 +88,14 @@ fantrax-nba balance-check --steady-state --include-ir  # Fixed Day-1 roster simu
 fantrax-nba balance-check [--days 28] [--fppg-source recent|season|fantrax]
 
 # Rest-of-Season Matchup & Playoff Simulation
-fantrax-nba season-sim                              # Simulate all remaining regular-season matchups & standings
+fantrax-nba season-sim                              # Simulate all remaining regular-season matchups, standings & movers
+fantrax-nba season-sim --model-streaming            # Fold manager streaming lift (from claim history) into projected scores
 fantrax-nba season-sim [--fppg-source blended|recent|season] [--playoff-spots 6] [--close-margin 50] [--drop "Player"]
+
+# Waiver-Wire Streaming Optimizer
+fantrax-nba stream-finder                           # Map open active slot-days & top streamers for current matchup week
+fantrax-nba stream-finder --period 12 --adds 3      # Plan a 3-add streaming chain for an upcoming scoring period
+fantrax-nba stream-finder [--drop "Vucevic"] [--pos F] [--fppg-source recent|season|blended]
 ```
 
 ---

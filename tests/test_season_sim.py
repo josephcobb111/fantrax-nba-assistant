@@ -218,3 +218,60 @@ def test_season_sim_tracks_biggest_movers_and_playoff_flips():
     report = format_season_sim_report(res)
     assert "UP   Surging Underdog: #2 -> #1 (+1 | 5-5 -> 7-5) [climbs into Playoffs!]" in report
     assert "DOWN Fading Leader: #1 -> #2 (-1 | 6-4 -> 6-6) [drops out of Playoffs!]" in report
+
+
+def test_season_sim_streaming_profiles_and_model_streaming_lift():
+    rosters = {
+        "a": TeamRoster("a", "Passive Team", 11, entries=[RosterEntry("p1", "Solid Player", "T1", "G", ("G",), RosterStatus.ACTIVE)]),
+        "b": TeamRoster("b", "Heavy Streamer", 11, entries=[RosterEntry("p2", "Slightly Less", "T1", "G", ("G",), RosterStatus.ACTIVE)]),
+    }
+    stats = {
+        "solid player": PlayerStats("Solid Player", "T1", 14, season_fppg=40.0, recent_fppg=40.0, std_fpts=5.0),
+        "slightly less": PlayerStats("Slightly Less", "T1", 14, season_fppg=35.0, recent_fppg=35.0, std_fpts=5.0),
+    }
+    # 7-day period with 2 games for T1 -> Static: Team A 80 vs Team B 70 (-10 for B)
+    periods = [MatchupPeriod(11, date(2027, 1, 4), date(2027, 1, 11), (("a", "b"),))]
+    schedule = {date(2027, 1, 4): {"T1"}, date(2027, 1, 6): {"T1"}}
+    standings = [
+        TeamStanding("a", "Passive Team", wins=6, losses=4, total_points_for=1000.0, rank=1),
+        TeamStanding("b", "Heavy Streamer", wins=5, losses=5, total_points_for=950.0, rank=2),
+    ]
+    # 10 completed periods -> Team B has 40 claims (4.0/wk = HEAVY, +72 FP/wk), Team A has 0 (PASSIVE)
+    claims = [{"team_id": "b", "team_name": "Heavy Streamer", "roster_period": 60 + (i % 12)} for i in range(40)]
+
+    res_obs = simulate_remaining_season(
+        my_team_id="b",
+        rosters=rosters,
+        standings=standings,
+        periods=periods,
+        has_league_median=False,
+        stats_by_name=stats,
+        injuries_by_name={},
+        schedule_by_date=schedule,
+        active_limits={"G": 1},
+        claim_history=claims,
+        model_streaming=False,
+        today=date(2027, 1, 4),
+    )
+    assert res_obs.forecasts[0].margin == -10.0
+    assert res_obs.streaming_profiles[0].activity_tier == "HEAVY"
+    assert res_obs.streaming_profiles[0].claims_per_week == 4.0
+    assert "LEAGUE STREAMING ACTIVITY" in format_season_sim_report(res_obs)
+
+    # With --model-streaming, Team B gets +72 FP/wk lift -> flips -10 into +62!
+    res_mod = simulate_remaining_season(
+        my_team_id="b",
+        rosters=rosters,
+        standings=standings,
+        periods=periods,
+        has_league_median=False,
+        stats_by_name=stats,
+        injuries_by_name={},
+        schedule_by_date=schedule,
+        active_limits={"G": 1},
+        claim_history=claims,
+        model_streaming=True,
+        today=date(2027, 1, 4),
+    )
+    assert res_mod.modeled_streaming is True
+    assert res_mod.forecasts[0].margin == 62.0

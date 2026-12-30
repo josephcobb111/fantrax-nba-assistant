@@ -1,0 +1,97 @@
+"""Tests for waiver-wire streaming optimizer and multi-add streaming chains."""
+
+from __future__ import annotations
+
+from datetime import date
+
+from fantrax_nba_assistant.models import InjuryReport, PlayerStats, RosterEntry, RosterStatus, TeamRoster
+from fantrax_nba_assistant.streaming import find_streaming_targets, format_stream_finder_report
+
+
+def test_stream_finder_prefers_open_off_night_games_and_builds_2_add_chain():
+    # 4-day window: Tue (day 0), Wed (day 1), Thu (day 2), Fri (day 3)
+    # Active limits: 1 G, 1 F.
+    # My roster has:
+    #   - Star G (T1, 50 FP/G): plays Wed & Fri -> G slot is FULL on Wed/Fri, OPEN on Tue/Thu!
+    #   - Star F (T1, 45 FP/G): plays Wed & Fri -> F slot is FULL on Wed/Fri, OPEN on Tue/Thu!
+    #   - Weak G (T2, 15 FP/G): plays Wed only -> 0 marginal pts because Star G already fills G on Wed!
+    # Free agents:
+    #   - Heavy Night Trap (T1, 35 FP/G, G): plays Wed & Fri -> 0 usable games because Star G (50) blocks him!
+    #   - Tue/Wed Guy (T3, 30 FP/G, G): plays Tue & Wed -> 1 usable game (Tue = +30)!
+    #   - Thu Guy (T4, 32 FP/G, G): plays Thu -> 1 usable game (Thu = +32)!
+    #   - Off-Night Ironman (T5, 28 FP/G, F): plays Tue & Thu -> 2 usable games (Tue + Thu = +56)!
+    # Best single add = Off-Night Ironman (+56).
+    # Best 2-add chain = Tue/Wed Guy on Tue (+30) -> Thu Guy on Thu (+32) = +62 net (beats +56 single add)!
+    my_roster = TeamRoster(
+        team_id="me",
+        team_name="Stream Squad",
+        period=11,
+        entries=[
+            RosterEntry("p1", "Star G", "T1", "G", ("G",), RosterStatus.ACTIVE),
+            RosterEntry("p2", "Star F", "T1", "F", ("F",), RosterStatus.ACTIVE),
+            RosterEntry("p3", "Weak G", "T2", "G", ("G",), RosterStatus.RESERVE),
+        ],
+    )
+    all_rosters = {"me": my_roster}
+
+    stats = {
+        "star g": PlayerStats("Star G", "T1", 14, season_games_played=20, recent_fppg=50.0, recent_median_fpts=49.0),
+        "star f": PlayerStats("Star F", "T1", 14, season_games_played=20, recent_fppg=45.0, recent_median_fpts=44.0),
+        "weak g": PlayerStats("Weak G", "T2", 14, season_games_played=20, recent_fppg=15.0, recent_median_fpts=14.0),
+        "heavy night trap": PlayerStats("Heavy Night Trap", "T1", 14, season_games_played=20, recent_fppg=35.0, recent_median_fpts=34.0),
+        "tue wed guy": PlayerStats("Tue Wed Guy", "T3", 14, season_games_played=20, recent_fppg=30.0, recent_median_fpts=29.0),
+        "thu guy": PlayerStats("Thu Guy", "T4", 14, season_games_played=20, recent_fppg=32.0, recent_median_fpts=31.0),
+        "off night ironman": PlayerStats("Off Night Ironman", "T5", 14, season_games_played=20, recent_fppg=28.0, recent_median_fpts=27.0),
+        "out waiver": PlayerStats("Out Waiver", "T5", 14, season_games_played=20, recent_fppg=40.0, recent_median_fpts=40.0),
+    }
+    pos_map = {
+        "heavy night trap": ("G",),
+        "tue wed guy": ("G",),
+        "thu guy": ("G",),
+        "off night ironman": ("F",),
+        "out waiver": ("F",),
+    }
+    injuries = {"out waiver": InjuryReport("Out Waiver", "T5", "Out", "Ankle")}
+
+    window = [date(2026, 12, 29), date(2026, 12, 30), date(2026, 12, 31), date(2027, 1, 1)]
+    schedule = {
+        date(2026, 12, 29): {"T3", "T5"},  # Tue (off-night)
+        date(2026, 12, 30): {"T1", "T2", "T3"},  # Wed (heavy)
+        date(2026, 12, 31): {"T4", "T5"},  # Thu (off-night)
+        date(2027, 1, 1): {"T1"},  # Fri (heavy)
+    }
+
+    res = find_streaming_targets(
+        my_roster=my_roster,
+        all_rosters=all_rosters,
+        stats_by_name=stats,
+        injuries_by_name=injuries,
+        schedule_by_date=schedule,
+        window_days=window,
+        active_limits={"G": 1, "F": 1},
+        player_positions_by_name=pos_map,
+        max_adds=2,
+    )
+
+    assert res.dropped_player_name == "Weak G"
+    assert res.dropped_player_marginal_pts == 0.0
+    assert res.total_open_slot_days == 4  # 2 open on Tue + 2 open on Thu
+
+    names = [c.name for c in res.candidates]
+    assert "Heavy Night Trap" not in names  # 0 usable games!
+    assert "Out Waiver" not in names  # Out injured!
+    assert res.candidates[0].name == "Off Night Ironman"
+    assert res.candidates[0].net_fpts_added == 56.0
+    assert res.candidates[0].usable_games == 2
+
+    # 2-add chain: Tue Wed Guy (+30 on Tue) -> Thu Guy (+32 on Thu) = +62 net FPTS!
+    assert len(res.chain_steps) == 2
+    assert res.chain_steps[0].player_name == "Tue Wed Guy"
+    assert res.chain_steps[1].player_name == "Thu Guy"
+    assert res.chain_total_net_fpts == 62.0
+    assert res.chain_total_usable_games == 2
+
+    report = format_stream_finder_report(res)
+    assert "Waiver Streaming Optimizer: Stream Squad" in report
+    assert "OPEN ACTIVE SLOTS BY DAY:" in report
+    assert "OPTIMAL 1-SLOT STREAMING CHAIN (2 adds, 2 usable games -> +62.0 net FPTS" in report

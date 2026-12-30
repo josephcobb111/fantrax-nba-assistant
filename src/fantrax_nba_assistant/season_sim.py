@@ -17,6 +17,21 @@ _DEFAULT_ACTIVE_LIMITS: dict[str, int] = {"G": 4, "F": 4, "C": 2}
 _HARD_OUT_STATUSES = {"OUT", "O", "SUSPENDED", "INJ", "IR"}
 _SOFT_INJURY_STATUSES = {"DAY-TO-DAY", "DTD", "QUESTIONABLE", "GTD", "DOUBTFUL"}
 _DEFAULT_STD_RATIO = 0.35
+_EST_NET_FPTS_PER_CLAIM = 18.0
+_MAX_MODELED_CLAIMS_PER_WEEK = 5.0
+
+
+@dataclass(frozen=True)
+class ManagerStreamingProfile:
+    """Historical waiver/FA claim cadence and streaming activity tier for one manager."""
+
+    team_id: str
+    team_name: str
+    total_claims: int
+    claims_per_week: float
+    recent_claims_14d: int
+    activity_tier: str  # "HEAVY" | "ACTIVE" | "MODERATE" | "PASSIVE"
+    est_stream_boost_fp_week: float
 
 
 @dataclass(frozen=True)
@@ -113,6 +128,8 @@ class MatchupForecast:
     league_median_win_prob: float = 0.0
     my_std_dev: float = 0.0
     opp_std_dev: float = 0.0
+    opp_claims_per_week: float | None = None
+    opp_stream_tier: str = ""
 
 
 @dataclass(frozen=True)
@@ -137,6 +154,8 @@ class ProjectedStanding:
     makes_playoffs: bool
     current_rank: int = 0
     rank_change: int = 0
+    claims_per_week: float | None = None
+    stream_tier: str = ""
 
 
 @dataclass(frozen=True)
@@ -180,6 +199,8 @@ class SeasonSimulationResult:
     sensitivity: list[SensitivityPoint] = field(default_factory=list)
     my_injury_notes: list[str] = field(default_factory=list)
     opponent_injury_notes: list[str] = field(default_factory=list)
+    streaming_profiles: list[ManagerStreamingProfile] = field(default_factory=list)
+    modeled_streaming: bool = False
 
 
 def parse_record_string(raw: str) -> tuple[int, int, int]:
@@ -215,6 +236,57 @@ def parse_standings(raw_standings: list[dict[str, Any]]) -> list[TeamStanding]:
             )
         )
     return standings
+
+
+def build_streaming_profiles(
+    claim_history: list[dict[str, Any]],
+    *,
+    active_team_ids: set[str],
+    team_names: dict[str, str],
+    completed_periods: int,
+) -> dict[str, ManagerStreamingProfile]:
+    """Summarize each active team's season waiver/FA claim cadence and streaming tier."""
+    weeks = max(1, completed_periods)
+    max_roster_period = max(
+        (int(c["roster_period"]) for c in claim_history if c.get("roster_period") is not None),
+        default=0,
+    )
+    recent_cutoff = max(0, max_roster_period - 14)
+
+    total_by_tid: dict[str, int] = {tid: 0 for tid in active_team_ids}
+    recent_by_tid: dict[str, int] = {tid: 0 for tid in active_team_ids}
+    for claim in claim_history:
+        tid = str(claim.get("team_id") or "").strip()
+        if tid not in total_by_tid:
+            continue
+        total_by_tid[tid] += 1
+        rp = claim.get("roster_period")
+        if rp is not None and int(rp) > recent_cutoff:
+            recent_by_tid[tid] += 1
+
+    profiles: dict[str, ManagerStreamingProfile] = {}
+    for tid in active_team_ids:
+        total = total_by_tid[tid]
+        per_wk = round(total / weeks, 1)
+        if per_wk >= 3.0:
+            tier = "HEAVY"
+        elif per_wk >= 1.5:
+            tier = "ACTIVE"
+        elif per_wk >= 0.5:
+            tier = "MODERATE"
+        else:
+            tier = "PASSIVE"
+        est_boost = round(min(per_wk, _MAX_MODELED_CLAIMS_PER_WEEK) * _EST_NET_FPTS_PER_CLAIM, 1)
+        profiles[tid] = ManagerStreamingProfile(
+            team_id=tid,
+            team_name=team_names.get(tid, tid),
+            total_claims=total,
+            claims_per_week=per_wk,
+            recent_claims_14d=recent_by_tid[tid],
+            activity_tier=tier,
+            est_stream_boost_fp_week=est_boost,
+        )
+    return profiles
 
 
 def _normal_win_prob(margin: float, std_dev: float) -> float:
@@ -505,6 +577,8 @@ def simulate_remaining_season(
     close_margin_threshold: float = 50.0,
     drop_queries: list[str] | None = None,
     today: date | None = None,
+    claim_history: list[dict[str, Any]] | None = None,
+    model_streaming: bool = False,
 ) -> SeasonSimulationResult:
     """Simulate every remaining regular-season matchup across the league with injury return dates."""
     if not periods:
@@ -532,6 +606,22 @@ def simulate_remaining_season(
 
     standing_by_id = {s.team_id: s for s in standings}
     explicit_drops = {normalize_player_name(q) for q in (drop_queries or []) if q.strip()}
+
+    team_names_map = {
+        tid: (rosters[tid].team_name if tid in rosters else (standing_by_id[tid].team_name if tid in standing_by_id else tid))
+        for tid in active_team_ids
+    }
+    decisions_per_period = 2 if has_league_median else 1
+    completed_periods = max((s.games_played for s in standings), default=0) // decisions_per_period
+
+    streaming_by_id: dict[str, ManagerStreamingProfile] = {}
+    if claim_history:
+        streaming_by_id = build_streaming_profiles(
+            claim_history,
+            active_team_ids=active_team_ids,
+            team_names=team_names_map,
+            completed_periods=completed_periods,
+        )
 
     # Build return-date-aware sim rosters for every active team
     team_sim_rosters: dict[str, list[_SimRosterPlayer]] = {}
@@ -583,6 +673,13 @@ def simulate_remaining_season(
                 schedule_by_date=schedule_by_date,
                 slots=slots,
             )
+            if model_streaming and tid in streaming_by_id:
+                boost = round(streaming_by_id[tid].est_stream_boost_fp_week * (len(period.game_dates) / 7.0), 1)
+                proj = replace(
+                    proj,
+                    projected_points=round(proj.projected_points + boost, 1),
+                    projected_median_points=round(proj.projected_median_points + boost, 1),
+                )
             week_projs[tid] = proj
             add_points_for[tid] += proj.projected_points
 
@@ -644,6 +741,7 @@ def simulate_remaining_season(
                 med_margin_me = round(me_p.projected_points - league_med, 1) if has_league_median else 0.0
                 med_prob_me = _normal_win_prob(med_margin_me, me_p.std_dev) if has_league_median else 0.0
 
+                opp_stream = streaming_by_id.get(opp_p.team_id)
                 my_forecasts.append(
                     MatchupForecast(
                         period=period.period,
@@ -669,6 +767,8 @@ def simulate_remaining_season(
                         league_median_win_prob=round(med_prob_me, 4),
                         my_std_dev=me_p.std_dev,
                         opp_std_dev=opp_p.std_dev,
+                        opp_claims_per_week=opp_stream.claims_per_week if opp_stream else None,
+                        opp_stream_tier=opp_stream.activity_tier if opp_stream else "",
                     )
                 )
 
@@ -697,6 +797,7 @@ def simulate_remaining_season(
         exp_w = round(cur_w + 0.5 * cur_t + exp_add_wins[tid], 1)
         proj_pf = round(cur_pf + add_points_for[tid], 1)
 
+        stream_prof = streaming_by_id.get(tid)
         raw_proj_standings.append(
             ProjectedStanding(
                 team_id=tid,
@@ -717,6 +818,8 @@ def simulate_remaining_season(
                 makes_playoffs=False,
                 current_rank=current_rank_by_id[tid],
                 rank_change=0,
+                claims_per_week=stream_prof.claims_per_week if stream_prof else None,
+                stream_tier=stream_prof.activity_tier if stream_prof else "",
             )
         )
 
@@ -799,6 +902,8 @@ def simulate_remaining_season(
         sensitivity=sensitivity,
         my_injury_notes=my_injury_notes,
         opponent_injury_notes=opp_injury_notes,
+        streaming_profiles=sorted(streaming_by_id.values(), key=lambda p: (-p.claims_per_week, -p.total_claims, p.team_name)),
+        modeled_streaming=(model_streaming and bool(streaming_by_id)),
     )
 
 
@@ -816,11 +921,12 @@ def format_season_sim_report(result: SeasonSimulationResult) -> str:
         f"-{result.projected_final_ties}" if result.projected_final_ties else ""
     )
 
+    stream_mode_note = " + streaming lift modeled" if result.modeled_streaming else ""
     lines = [
         f"Rest-of-Season Matchup Simulation: {result.my_team_name}",
         (
             f"Remaining: {result.remaining_periods_count} regular-season periods | "
-            f"Scoring model: {result.fppg_source} FP/G + ESPN return dates"
+            f"Scoring model: {result.fppg_source} FP/G + ESPN return dates{stream_mode_note}"
         ),
         f"Record Projection: {cur_rec} now -> {fin_rec} projected (E[W]: {result.expected_final_wins:.1f}) | {playoff_status}",
         f"Playoff Cushion: {abs(result.games_above_playoff_cutline):.1f} games {cut_verb} {cut_target} | "
@@ -833,6 +939,7 @@ def format_season_sim_report(result: SeasonSimulationResult) -> str:
             f"{result.proj_median_wins}-{result.proj_median_losses} vs. League Median"
         )
 
+    has_stream_info = bool(result.streaming_profiles)
     lines.append("")
     lines.append("REMAINING MATCHUPS:")
     if result.has_league_median:
@@ -845,6 +952,8 @@ def format_season_sim_report(result: SeasonSimulationResult) -> str:
             f"{'Per':<4} {'Dates':<14} {'Opponent':<20} {'MyPts':>7} {'OppPts':>7} "
             f"{'Margin':>8} {'MedMgn':>8} {'Win%':>5} {'Res':<4} {'Gms':>7}"
         )
+    if has_stream_info:
+        hdr += f"  {'OppAdds':<12}"
     lines.append(hdr)
     lines.append("-" * len(hdr))
 
@@ -856,17 +965,24 @@ def format_season_sim_report(result: SeasonSimulationResult) -> str:
         if result.has_league_median:
             lg_res = "W" if f.league_median_margin > 0 else ("L" if f.league_median_margin < 0 else "T")
             lg_str = f"{f.league_median_margin:+.0f} {lg_res}"
-            lines.append(
+            row_str = (
                 f"P{f.period:<3} {f.period_label[:14]:<14} {f.opponent_name[:20]:<20} "
                 f"{f.my_points:>7.1f} {f.opp_points:>7.1f} {f.margin:>+8.1f} {f.median_margin:>+8.1f} "
                 f"{f.win_prob * 100:>4.0f}% {res_tag:<4} {lg_str:>8} {gms_str:>7}"
             )
         else:
-            lines.append(
+            row_str = (
                 f"P{f.period:<3} {f.period_label[:14]:<14} {f.opponent_name[:20]:<20} "
                 f"{f.my_points:>7.1f} {f.opp_points:>7.1f} {f.margin:>+8.1f} {f.median_margin:>+8.1f} "
                 f"{f.win_prob * 100:>4.0f}% {res_tag:<4} {gms_str:>7}"
             )
+        if has_stream_info:
+            if f.opp_claims_per_week is not None:
+                st_str = f"{f.opp_claims_per_week:.1f}/wk {f.opp_stream_tier[:4]}"
+            else:
+                st_str = "-"
+            row_str += f"  {st_str:<12}"
+        lines.append(row_str)
 
     lines.append(f"  (* = close matchup within +/-{result.close_margin_threshold:.0f} pts; MedMgn = 50th-percentile median margin)")
 
@@ -935,6 +1051,24 @@ def format_season_sim_report(result: SeasonSimulationResult) -> str:
             po_flip = " [drops out of Playoffs!]" if (st.current_rank <= result.playoff_spots and not st.makes_playoffs) else ""
             lines.append(
                 f"  DOWN {st.team_name}: #{st.current_rank} -> #{st.projected_rank} ({st.rank_change:+d} | {now_s} -> {fin_s}){po_flip}"
+            )
+
+    if result.streaming_profiles:
+        lines.append("")
+        mode_hint = (
+            "APPLIED to projected scores (--model-streaming)"
+            if result.modeled_streaming
+            else "observational only; pass --model-streaming to apply lift to scores"
+        )
+        lines.append(f"LEAGUE STREAMING ACTIVITY (WAIVER/FA CLAIMS - {mode_hint}):")
+        st_hdr = f"{'Team':<25} {'Total':>6} {'Adds/wk':>8} {'Last14d':>8} {'Tier':<9} {'EstLift':>10}"
+        lines.append(st_hdr)
+        lines.append("-" * len(st_hdr))
+        for sp_row in result.streaming_profiles:
+            mark = "*" if sp_row.team_id == result.my_team_id else " "
+            lines.append(
+                f"{sp_row.team_name[:24]:<24}{mark} {sp_row.total_claims:>6} {sp_row.claims_per_week:>7.1f} "
+                f"{sp_row.recent_claims_14d:>8} {sp_row.activity_tier:<9} {sp_row.est_stream_boost_fp_week:>+7.1f}/wk"
             )
 
     if result.my_injury_notes:

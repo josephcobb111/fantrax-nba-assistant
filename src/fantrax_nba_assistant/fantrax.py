@@ -240,6 +240,77 @@ class FantraxClient:
             cleaned.append(item)
         return cleaned
 
+    def get_claim_history(self, league_id: str, max_pages: int = 10) -> list[dict[str, Any]]:
+        """Fetch executed waiver/FA claim transactions via Fantrax's fxpa/req endpoint.
+
+        Requires a valid browser session cookie (`self.cookie`).
+        """
+        if not self.cookie:
+            raise FantraxAuthError("Transaction history requires FANTRAX_COOKIE in .env.")
+
+        claims: list[dict[str, Any]] = []
+        page = 1
+        while page <= max_pages:
+            resp = self._fxpa_request(
+                league_id,
+                [
+                    {
+                        "method": "getTransactionDetailsHistory",
+                        "data": {
+                            "view": "CLAIM_DROP",
+                            "maxResultsPerPage": "500",
+                            "page": str(page),
+                        },
+                    }
+                ],
+            )[0]
+            rows = (resp.get("table") or {}).get("rows") or []
+            for row in rows:
+                if not isinstance(row, dict):
+                    continue
+                if row.get("deleted") or not row.get("executed"):
+                    continue
+                tx_type = str(row.get("transactionType") or "").strip().upper()
+                if tx_type != "CLAIM":
+                    continue
+
+                team_id = ""
+                team_name = ""
+                date_str = ""
+                roster_period: int | None = None
+                for cell in row.get("cells") or []:
+                    if not isinstance(cell, dict):
+                        continue
+                    key = str(cell.get("key") or "").lower()
+                    if key == "team":
+                        team_id = str(cell.get("teamId") or "").strip()
+                        team_name = str(cell.get("content") or "").strip()
+                    elif key == "date":
+                        date_str = str(cell.get("content") or "").strip()
+                    elif key == "week":
+                        roster_period = _safe_int(cell.get("content"))
+
+                scorer = row.get("scorer") or {}
+                player_name = str(scorer.get("name") or scorer.get("shortName") or "").strip()
+                claims.append(
+                    {
+                        "team_id": team_id,
+                        "team_name": team_name,
+                        "player_name": player_name,
+                        "claim_type": str(row.get("claimType") or "").strip(),
+                        "date": date_str,
+                        "roster_period": roster_period,
+                    }
+                )
+
+            pag = resp.get("paginatedResultSet") or {}
+            total_pages = _safe_int(pag.get("totalNumPages")) or 1
+            if page >= total_pages:
+                break
+            page += 1
+
+        return claims
+
     def list_teams(self, league_id: str) -> list[tuple[str, str]]:
         """Return a list of (team_id, team_name) tuples for all teams in the league."""
         if self.uses_web_api:
