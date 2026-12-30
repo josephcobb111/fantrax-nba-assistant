@@ -15,6 +15,7 @@ from fantrax_nba_assistant.injuries import InjuryClient
 from fantrax_nba_assistant.nba_stats import NBAStatsClient, build_volatility_summary, score_game_logs, summarize_player_game_logs
 from fantrax_nba_assistant.normalize import normalize_player_name, parse_positions
 from fantrax_nba_assistant.notifier import NotificationError, build_notifier
+from fantrax_nba_assistant.playoff_sim import format_playoff_sim_report, simulate_playoffs
 from fantrax_nba_assistant.season_sim import MatchupPeriod, format_season_sim_report, parse_standings, simulate_remaining_season
 from fantrax_nba_assistant.state import AuthAlertState, InjuryStateStore, format_injury_alert
 from fantrax_nba_assistant.streaming import find_streaming_targets, format_stream_finder_report
@@ -199,6 +200,44 @@ def build_parser() -> argparse.ArgumentParser:
         "--model-streaming",
         action="store_true",
         help="Fold estimated weekly waiver-streaming lift (from league claim history) into projected team scores",
+    )
+
+    # playoff-sim
+    p_po = subparsers.add_parser(
+        "playoff-sim",
+        help="Simulate the 6-team playoff bracket (Top-2 Byes, Periods 19-21) with round forecasts and title odds",
+    )
+    p_po.add_argument(
+        "--fppg-source",
+        choices=["blended", "recent", "season"],
+        default="blended",
+        help="Player projection basis: blended (50%% season + 50%% L14, default), recent, or season",
+    )
+    p_po.add_argument(
+        "--seed-source",
+        choices=["projected", "current"],
+        default="projected",
+        help="Use projected final regular-season standings (default) or current standings for Top-6 seeds",
+    )
+    p_po.add_argument(
+        "--seeds",
+        default="",
+        help="Optional comma-separated 6 team names in seed order 1..6 to test a custom bracket",
+    )
+    p_po.add_argument(
+        "--playoff-periods",
+        default="",
+        help="Optional comma-separated 3 playoff period numbers (default: auto-detected from Fantrax, e.g. 19,20,21)",
+    )
+    p_po.add_argument(
+        "--drop",
+        default="",
+        help="Comma-separated players on your team to drop when an IR player returns",
+    )
+    p_po.add_argument(
+        "--model-streaming",
+        action="store_true",
+        help="Fold estimated waiver-streaming lift (from league claim history) into projected playoff scores",
     )
 
     # stream-finder
@@ -935,6 +974,145 @@ def cmd_season_sim(
     return 0
 
 
+def cmd_playoff_sim(
+    cfg: AppConfig,
+    fantrax: FantraxClient,
+    nba_stats: NBAStatsClient,
+    injuries_client: InjuryClient,
+    *,
+    fppg_source: str = "blended",
+    seed_source: str = "projected",
+    seeds: str = "",
+    playoff_periods_arg: str = "",
+    drop: str = "",
+    model_streaming: bool = False,
+) -> int:
+    """Simulate the 3-round, 6-team playoff bracket (Top-2 Byes) across Periods 19-21."""
+    league_id = _require_league_id(cfg)
+    if fantrax.uses_web_api:
+        raise FantraxAPIError("playoff-sim requires FANTRAX_API_KEY (official developer API) for periods and standings.")
+
+    league_info = fantrax.get_league_info(league_id)
+    players_by_id = fantrax.get_nba_players()
+    all_rosters = fantrax.get_team_rosters(
+        league_id=league_id,
+        players_by_id=players_by_id,
+        league_info=league_info,
+    )
+    raw_standings = fantrax.get_standings(league_id)
+    standings = parse_standings(raw_standings)
+
+    my_team_id = cfg.team_id
+    if not my_team_id and cfg.team_name:
+        needle = cfg.team_name.strip().lower()
+        matches = [r.team_id for r in all_rosters.values() if needle in r.team_name.lower()]
+        if len(matches) == 1:
+            my_team_id = matches[0]
+    if my_team_id not in all_rosters:
+        raise FantraxAPIError(f"Could not locate team '{cfg.team_id or cfg.team_name}' in league '{league_id}'.")
+
+    active_limits: dict[str, int] = {}
+    max_roster_size: int | None = None
+    roster_info = league_info.get("rosterInfo") or {}
+    if roster_info.get("maxTotalPlayers") is not None:
+        max_roster_size = int(roster_info["maxTotalPlayers"])
+    for pos_name, rule in (roster_info.get("positionConstraints") or {}).items():
+        if isinstance(rule, dict) and rule.get("maxActive") is not None:
+            active_limits[str(pos_name).upper()] = int(rule["maxActive"])
+
+    scoring_periods = parse_fxea_scoring_periods(league_info)
+    matchups_by_period, has_league_median, _ = parse_fxea_matchups(league_info)
+
+    # Resolve 3 playoff periods (default from Fantrax playoffs.firstPlayoffPeriod -> e.g. 19, 20, 21)
+    if playoff_periods_arg.strip():
+        po_nums = [int(x.strip()) for x in playoff_periods_arg.split(",") if x.strip()]
+    else:
+        raw_po = league_info.get("playoffs")
+        playoffs_meta = raw_po if isinstance(raw_po, dict) else {}
+        first_po = int(playoffs_meta.get("firstPlayoffPeriod") or 19)
+        po_nums = [first_po, first_po + 1, first_po + 2]
+
+    playoff_periods: list[MatchupPeriod] = []
+    for per_num in po_nums:
+        if per_num not in scoring_periods:
+            raise FantraxAPIError(f"Playoff period {per_num} not found in Fantrax league scoringPeriods.")
+        start_d, end_d = scoring_periods[per_num]
+        playoff_periods.append(MatchupPeriod(period=per_num, start_date=start_d, end_date=end_d))
+
+    today = date.today()
+    decisions_per_period = 2 if has_league_median else 1
+    completed_periods = max((s.games_played for s in standings), default=0) // decisions_per_period
+    first_po_num = min(p.period for p in playoff_periods)
+
+    regular_periods: list[MatchupPeriod] = []
+    for per_num in sorted(matchups_by_period.keys()):
+        if per_num >= first_po_num or per_num not in scoring_periods:
+            continue
+        start_d, end_d = scoring_periods[per_num]
+        if completed_periods > 0:
+            if per_num <= completed_periods:
+                continue
+        elif end_d <= today:
+            continue
+        regular_periods.append(
+            MatchupPeriod(
+                period=per_num,
+                start_date=start_d,
+                end_date=end_d,
+                h2h_pairs=tuple(matchups_by_period[per_num]),
+            )
+        )
+
+    all_periods = regular_periods + playoff_periods
+    min_date = min(p.start_date for p in all_periods)
+    max_date = max(p.game_dates[-1] for p in all_periods)
+
+    season = cfg.analysis.resolved_season()
+    all_rostered_players = [(e.name, e.nba_team) for r in all_rosters.values() for e in r.entries]
+    stats_by_name = nba_stats.get_recent_player_stats(
+        season=season,
+        last_n_games=cfg.analysis.lookback_games,
+        scoring=cfg.scoring,
+        roster_players=all_rostered_players,
+    )
+    injuries = injuries_client.get_nba_injuries()
+    schedule_by_date = nba_stats.get_season_schedule_by_date(start_date=min_date, end_date=max_date)
+
+    claim_history: list[dict] = []
+    if cfg.fantrax_cookie:
+        try:
+            fxpa_client = FantraxClient(cookie=cfg.fantrax_cookie)
+            claim_history = fxpa_client.get_claim_history(league_id)
+        except (FantraxAuthError, FantraxAPIError) as exc:
+            print(f"Note: skipping league streaming history ({exc})", file=sys.stderr)
+
+    custom_seed_list = [s.strip() for s in seeds.split(",") if s.strip()] if seeds.strip() else None
+    drop_list = [p.strip() for p in drop.split(",") if p.strip()]
+
+    result = simulate_playoffs(
+        my_team_id=my_team_id,
+        rosters=all_rosters,
+        standings=standings,
+        regular_season_periods=regular_periods,
+        playoff_periods=playoff_periods,
+        has_league_median=has_league_median,
+        stats_by_name=stats_by_name,
+        injuries_by_name=injuries,
+        schedule_by_date=schedule_by_date,
+        active_limits=active_limits or None,
+        max_roster_size=max_roster_size,
+        fppg_source=fppg_source,
+        seed_source=seed_source,
+        custom_seeds=custom_seed_list,
+        drop_queries=drop_list,
+        today=today,
+        claim_history=claim_history or None,
+        model_streaming=model_streaming,
+    )
+    print(format_playoff_sim_report(result))
+    return 0
+
+
 def cmd_stream_finder(
     cfg: AppConfig,
     fantrax: FantraxClient,
@@ -1312,6 +1490,20 @@ def main(argv: list[str] | None = None) -> int:
                 close_margin=args.close_margin,
                 drop=args.drop,
                 start_period=args.start_period,
+                model_streaming=args.model_streaming,
+            )
+
+        if args.command == "playoff-sim":
+            return cmd_playoff_sim(
+                cfg,
+                fantrax,
+                nba_stats,
+                injuries_client,
+                fppg_source=args.fppg_source,
+                seed_source=args.seed_source,
+                seeds=args.seeds,
+                playoff_periods_arg=args.playoff_periods,
+                drop=args.drop,
                 model_streaming=args.model_streaming,
             )
 
