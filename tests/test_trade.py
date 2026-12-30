@@ -300,9 +300,14 @@ def test_evaluate_3_for_2_suggests_best_healthy_waiver_pickups_and_resolves_og()
     expected_raw = round((39.50 + 36.0) - (39.78 + 33.68 + 15.34), 2)
     assert assessment.season_delta == expected_raw
     assert assessment.adjusted_season_delta == round(expected_raw + 31.0, 2)
+    # Positional shift includes Waiver Gem (G): gave 2G + 1C, got 2F + added 1G -> G net -1, F net +2, C net -1
+    assert assessment.pos_after["G"] == assessment.pos_before["G"] - 1
+    assert assessment.pos_after["F"] == assessment.pos_before.get("F", 0) + 2
+    assert assessment.pos_after["C"] == assessment.pos_before["C"] - 1
 
     report = format_trade_report(assessment)
     assert "+ADD  Waiver Gem" in report
+    assert "incl. +Waiver Gem" in report
     assert "TOP WAIVER PICKUPS TO EVEN OUT TRADE (1 open slot):" in report
 
 
@@ -319,10 +324,12 @@ def test_evaluate_1_for_2_suggests_drop_candidates():
         my_team_id="my_team",
     )
 
-    # Weakest non-IR bench player on my_team is Bench Big (21.0 FP/G)
+    # Weakest non-IR bench player on my_team is Bench Big (21.0 FP/G, C)
     assert assessment.drop_candidates[0].name == "Bench Big"
     assert assessment.adjusted_season_delta == round((36.16 + 34.11) - 39.78 - 21.0, 2)
+    assert assessment.pos_after["C"] == assessment.pos_before["C"] - 1
     report = format_trade_report(assessment)
+    assert "after dropping Bench Big" in report
     assert "SUGGESTED DROP CANDIDATES (1 slot needed):" in report
 
 

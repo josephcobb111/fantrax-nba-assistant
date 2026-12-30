@@ -405,6 +405,11 @@ def evaluate_trade(
         adjusted_season_delta = round(season_delta + waiver_season_add, 2)
         adjusted_recent_delta = round(recent_delta + waiver_recent_add, 2)
         adjusted_median_delta = round(median_delta + waiver_median_add, 2)
+        if my_roster:
+            for p in chosen_waivers:
+                w_pos = _primary_pos(p)
+                if w_pos:
+                    pos_after[w_pos] = pos_after.get(w_pos, 0) + 1
     elif slot_diff < 0 and len(drop_candidates) >= abs(slot_diff):
         chosen_drops = drop_candidates[: abs(slot_diff)]
         drop_season_cost = sum(p.season_fppg for p in chosen_drops)
@@ -414,6 +419,11 @@ def evaluate_trade(
         adjusted_season_delta = round(season_delta - drop_season_cost, 2)
         adjusted_recent_delta = round(recent_delta - drop_recent_cost, 2)
         adjusted_median_delta = round(median_delta - drop_median_cost, 2)
+        if my_roster:
+            for p in chosen_drops:
+                d_pos = _primary_pos(p)
+                if d_pos and pos_after.get(d_pos, 0) > 0:
+                    pos_after[d_pos] -= 1
     else:
         rep_fppg = estimate_replacement_fppg(my_roster, stats_by_name)
         adjusted_season_delta = round(season_delta + slot_diff * rep_fppg, 2)
@@ -573,7 +583,15 @@ def _build_trade_reasons(
         if p.injury is not None:
             reasons.append(f"Injury watch on incoming {p.name}: {p.injury.status}.")
 
-    if pos_before and pos_after and pos_before != pos_after:
+    if pos_before and pos_after:
+        pos_context = ""
+        if slot_diff > 0 and len(waiver_pickups) >= slot_diff:
+            added_lbl = " + ".join(p.name for p in waiver_pickups[:slot_diff])
+            pos_context = f" (incl. +{added_lbl})"
+        elif slot_diff < 0 and len(drop_candidates) >= abs(slot_diff):
+            dropped_lbl = " + ".join(p.name for p in drop_candidates[: abs(slot_diff)])
+            pos_context = f" (after dropping {dropped_lbl})"
+
         changes = []
         for pos in sorted(set(pos_before) | set(pos_after)):
             b_cnt = pos_before.get(pos, 0)
@@ -582,7 +600,9 @@ def _build_trade_reasons(
                 limit_str = f"/{pos_limits[pos]} active" if pos in pos_limits else ""
                 changes.append(f"{pos}: {b_cnt}->{a_cnt}{limit_str}")
         if changes:
-            reasons.append(f"Non-IR positional depth shift: {', '.join(changes)}.")
+            reasons.append(f"Non-IR positional depth shift{pos_context}: {', '.join(changes)}.")
+        elif pos_context:
+            reasons.append(f"Non-IR positional depth unchanged{pos_context}.")
 
     return reasons
 
