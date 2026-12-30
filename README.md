@@ -101,7 +101,7 @@ fantrax-nba stream-finder [--drop "Vucevic,Fears"] [--max-drop-fppg 28] [--pos F
 
 # Long-Term Waiver Wire Talent Hunter
 fantrax-nba waiver-hunter                           # Hunt role surges, ramps, usage bumps, value adds & injury stashes
-fantrax-nba waiver-hunter [--category all|breakout|role|injury|value] [--pos F] [--drop "Vucevic"] [--days 28]
+fantrax-nba waiver-hunter [--category all|breakout|role|injury|value|trending] [--pos F] [--drop "Vucevic"] [--days 28]
 ```
 
 ---

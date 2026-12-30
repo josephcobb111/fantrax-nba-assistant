@@ -268,7 +268,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_hunt.add_argument(
         "--category",
-        choices=["all", "breakout", "role", "injury", "value"],
+        choices=["all", "breakout", "role", "injury", "value", "trending"],
         default="all",
         help="Focus hunt on a specific signal category (default: all)",
     )
@@ -1020,6 +1020,14 @@ def cmd_waiver_hunter(
     sched_map = nba_stats.get_season_schedule_by_date(start_date=today, end_date=end_d)
     daily_teams = [sched_map.get(today + timedelta(days=offset), set()) for offset in range(sim_days)]
 
+    roster_trends: dict[str, dict] = {}
+    if cfg.fantrax_cookie:
+        try:
+            fxpa_client = FantraxClient(cookie=cfg.fantrax_cookie)
+            roster_trends = fxpa_client.get_available_roster_trends(league_id)
+        except (FantraxAuthError, FantraxAPIError) as exc:
+            print(f"Note: skipping Fantrax %Ros trends ({exc})", file=sys.stderr)
+
     result = hunt_waiver_targets(
         my_roster=all_rosters[my_team_id],
         all_rosters=all_rosters,
@@ -1029,6 +1037,7 @@ def cmd_waiver_hunter(
         active_limits=active_limits or None,
         target_roster=cfg.analysis.target_roster,
         player_positions_by_name=player_positions_by_name,
+        roster_trends=roster_trends or None,
         drop_query=drop,
         position_filter=pos,
         category=category,

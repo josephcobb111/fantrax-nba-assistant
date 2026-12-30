@@ -311,6 +311,90 @@ class FantraxClient:
 
         return claims
 
+    def get_available_roster_trends(self, league_id: str, max_results: int = 200) -> dict[str, dict[str, Any]]:
+        """Fetch Fantrax %Ros and +/- %Ros trend for available free agents via fxpa/req.
+
+        Batches two `getPlayerStats` queries (sorted by +/- %Ros and by %Ros) in a single
+        RPC call to capture both surging sleepers and widely-rostered available players.
+        Requires a valid browser session cookie (`self.cookie`).
+        """
+        if not self.cookie:
+            raise FantraxAuthError("Fantrax roster-percentage trends require FANTRAX_COOKIE in .env.")
+
+        from fantrax_nba_assistant.normalize import normalize_player_name
+
+        responses = self._fxpa_request(
+            league_id,
+            [
+                {
+                    "method": "getPlayerStats",
+                    "data": {
+                        "statusOrTeamFilter": "ALL_AVAILABLE",
+                        "sortType": "OVERVIEW_PLUS_MINUS_PERCENT_OWNED_2",
+                        "maxResultsPerPage": str(max_results),
+                        "view": "STATS",
+                    },
+                },
+                {
+                    "method": "getPlayerStats",
+                    "data": {
+                        "statusOrTeamFilter": "ALL_AVAILABLE",
+                        "sortType": "OVERVIEW_PERCENT_OWNED_2",
+                        "maxResultsPerPage": str(max_results),
+                        "view": "STATS",
+                    },
+                },
+            ],
+        )
+
+        trends: dict[str, dict[str, Any]] = {}
+        for resp in responses:
+            header_cells = (resp.get("tableHeader") or {}).get("cells") or []
+            ros_idx: int | None = None
+            pm_idx: int | None = None
+            fppg_idx: int | None = None
+            for idx, hc in enumerate(header_cells):
+                if not isinstance(hc, dict):
+                    continue
+                sort_key = str(hc.get("sortKey") or "").upper()
+                short = str(hc.get("shortName") or "").upper()
+                if sort_key == "OVERVIEW_PERCENT_OWNED_2" or short == "ROS":
+                    ros_idx = idx
+                elif sort_key == "OVERVIEW_PLUS_MINUS_PERCENT_OWNED_2" or short == "+/-":
+                    pm_idx = idx
+                elif sort_key == "FPTS_PER_GAME" or short == "FP/G":
+                    fppg_idx = idx
+
+            for row in resp.get("statsTable") or []:
+                if not isinstance(row, dict):
+                    continue
+                scorer = row.get("scorer") or {}
+                raw_name = str(scorer.get("name") or scorer.get("shortName") or "").strip()
+                if not raw_name:
+                    continue
+                key = normalize_player_name(raw_name)
+                if not key or key in trends:
+                    continue
+
+                cells = row.get("cells") or []
+                ros_val = _parse_percent_cell(cells[ros_idx]) if (ros_idx is not None and ros_idx < len(cells)) else None
+                pm_val = _parse_percent_cell(cells[pm_idx]) if (pm_idx is not None and pm_idx < len(cells)) else None
+                fppg_val = (
+                    _safe_float(str((cells[fppg_idx] or {}).get("content") or "").replace(",", "").strip())
+                    if (fppg_idx is not None and fppg_idx < len(cells) and isinstance(cells[fppg_idx], dict))
+                    else None
+                )
+                trends[key] = {
+                    "name": raw_name,
+                    "nba_team": normalize_team_abbrev(scorer.get("teamShortName") or scorer.get("teamName")),
+                    "positions": parse_positions(scorer.get("posShortNames")),
+                    "roster_pct": ros_val,
+                    "roster_pct_change": pm_val,
+                    "fantrax_fppg": fppg_val,
+                }
+
+        return trends
+
     def list_teams(self, league_id: str) -> list[tuple[str, str]]:
         """Return a list of (team_id, team_name) tuples for all teams in the league."""
         if self.uses_web_api:
@@ -816,6 +900,16 @@ def _safe_float(value: Any) -> float | None:
         return float(value)
     except (TypeError, ValueError):
         return None
+
+
+def _parse_percent_cell(cell: Any) -> float | None:
+    """Parse a Fantrax percentage cell like '98%', '+6%', or '-2%' into a float."""
+    if not isinstance(cell, dict):
+        return None
+    raw = str(cell.get("content") or "").replace("%", "").replace(",", "").strip()
+    if not raw or raw in {"-", "N/A"}:
+        return None
+    return _safe_float(raw)
 
 
 def parse_fxea_scoring_weights(league_info: dict[str, Any]) -> dict[str, float]:

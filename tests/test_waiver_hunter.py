@@ -112,3 +112,73 @@ def test_waiver_hunter_detects_role_surge_usage_bump_and_injury_stash():
     assert "Breakout Wing" in report
     assert "INJURED STASHES RETURNING SOON" in report
     assert "Returning Stash" in report
+
+
+def test_waiver_hunter_flags_fantrax_roster_pct_trending_adds_and_high_ros():
+    today = date(2026, 12, 29)
+    base = date(2026, 12, 5)
+
+    rows = (
+        _make_player_rows("My Star G", "T1", [(i * 2, 34, 40) for i in range(12)], base)
+        + _make_player_rows("My Weak C", "T1", [(i * 2, 20, 16) for i in range(12)], base)
+        + _make_player_rows("Trending Sleeper", "T2", [(i * 2, 24, 22) for i in range(12)], base)
+        + _make_player_rows("Overlooked Vet", "T3", [(i * 2, 30, 29) for i in range(12)], base)
+    )
+    scored = score_game_logs(pd.DataFrame(rows), {"PTS": 1.0})
+
+    my_roster = TeamRoster(
+        team_id="me",
+        team_name="Trend Squad",
+        period=11,
+        entries=[
+            RosterEntry("p1", "My Star G", "T1", "G", ("G",), RosterStatus.ACTIVE),
+            RosterEntry("p2", "My Weak C", "T1", "C", ("C",), RosterStatus.ACTIVE),
+        ],
+    )
+    roster_trends = {
+        "trending sleeper": {
+            "name": "Trending Sleeper",
+            "nba_team": "T2",
+            "positions": ("G",),
+            "roster_pct": 42.0,
+            "roster_pct_change": 12.0,
+        },
+        "overlooked vet": {
+            "name": "Overlooked Vet",
+            "nba_team": "T3",
+            "positions": ("F",),
+            "roster_pct": 88.0,
+            "roster_pct_change": 0.0,
+        },
+    }
+    daily_sched = [{"T1", "T2", "T3"} if i % 2 == 0 else set() for i in range(14)]
+
+    res = hunt_waiver_targets(
+        my_roster=my_roster,
+        all_rosters={"me": my_roster},
+        scored_logs=scored,
+        injuries_by_name={},
+        daily_playing_teams=daily_sched,
+        active_limits={"G": 1, "F": 1, "C": 1},
+        target_roster={"G": 1, "F": 1, "C": 1},
+        roster_trends=roster_trends,
+        category="trending",
+        start_date=today,
+    )
+
+    by_name = {t.name: t for t in res.targets}
+    assert "Trending Sleeper" in by_name
+    assert "TRENDING_ADD" in by_name["Trending Sleeper"].signals
+    assert by_name["Trending Sleeper"].roster_pct_change == 12.0
+
+    assert "Overlooked Vet" in by_name
+    assert "HIGH_ROS" in by_name["Overlooked Vet"].signals
+    assert by_name["Overlooked Vet"].roster_pct == 88.0
+
+    assert len(res.trending_adds) == 1
+    assert res.trending_adds[0].name == "Trending Sleeper"
+
+    report = format_waiver_hunter_report(res)
+    assert "Ros%(+/-)" in report
+    assert "TRENDING ON FANTRAX (RISING %ROSTERED" in report
+    assert "Ros 42% (+12%)" in report

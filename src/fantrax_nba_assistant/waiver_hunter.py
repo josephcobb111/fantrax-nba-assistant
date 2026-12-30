@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import date, timedelta
+from typing import Any
 
 import pandas as pd
 
@@ -71,6 +72,8 @@ class WaiverHuntTarget:
     injury_status: str = ""
     return_date: str | None = None
     is_injury_stash: bool = False
+    roster_pct: float | None = None
+    roster_pct_change: float | None = None
 
 
 @dataclass(frozen=True)
@@ -85,6 +88,7 @@ class WaiverHunterResult:
     deficit_positions: tuple[str, ...]
     targets: list[WaiverHuntTarget] = field(default_factory=list)
     injury_stashes: list[WaiverHuntTarget] = field(default_factory=list)
+    trending_adds: list[WaiverHuntTarget] = field(default_factory=list)
 
 
 def compute_player_trend_metrics(
@@ -196,6 +200,8 @@ def _detect_signals_and_reasons(
     out_star_teammates: list[tuple[str, float, str | None]],
     weakest_drop_fppg: float,
     today: date,
+    roster_pct: float | None = None,
+    roster_pct_change: float | None = None,
 ) -> tuple[list[str], list[str], float, bool]:
     """Identify all waiver-add signals and compute a composite hunt priority score."""
     signals: list[str] = []
@@ -265,6 +271,19 @@ def _detect_signals_and_reasons(
         )
         bonus += min(8.0, (tm.blended_fppg - weakest_drop_fppg) * 0.5)
 
+    # 7. Fantrax crowd-wisdom signals: rising %Ros (+/-) and widely-rostered players left on waivers
+    if roster_pct_change is not None and roster_pct_change >= 2.0:
+        ros_disp = f"{roster_pct:.0f}%" if roster_pct is not None else "?"
+        signals.append("TRENDING_ADD")
+        reasons.append(f"Trending on Fantrax: {ros_disp} rostered ({roster_pct_change:+.0f}% recently — GMs actively adding)")
+        bonus += min(8.0, roster_pct_change * 0.8)
+
+    if roster_pct is not None and roster_pct >= 65.0:
+        chg_disp = f", {roster_pct_change:+.0f}%" if roster_pct_change is not None else ""
+        signals.append("HIGH_ROS")
+        reasons.append(f"Widely rostered across Fantrax ({roster_pct:.0f}% Ros{chg_disp}) yet available in your league")
+        bonus += min(5.0, (roster_pct - 60.0) * 0.12)
+
     return signals, reasons, bonus, False
 
 
@@ -286,6 +305,7 @@ def hunt_waiver_targets(
     active_limits: dict[str, int] | None = None,
     target_roster: dict[str, int] | None = None,
     player_positions_by_name: dict[str, tuple[str, ...]] | None = None,
+    roster_trends: dict[str, dict[str, Any]] | None = None,
     drop_query: str = "",
     position_filter: str = "",
     category: str = "all",
@@ -425,6 +445,8 @@ def hunt_waiver_targets(
 
     healthy_targets: list[WaiverHuntTarget] = []
     stash_targets: list[WaiverHuntTarget] = []
+    trending_pool: list[WaiverHuntTarget] = []
+    trends_lookup = roster_trends or {}
 
     for name_key, tm in trends.items():
         if name_key in rostered_keys:
@@ -432,7 +454,11 @@ def hunt_waiver_targets(
         if tm.season_gp < min_games:
             continue
 
-        positions = (player_positions_by_name or {}).get(name_key) or ()
+        trend_meta = trends_lookup.get(name_key) or {}
+        ros_pct: float | None = trend_meta.get("roster_pct")
+        ros_chg: float | None = trend_meta.get("roster_pct_change")
+
+        positions = (player_positions_by_name or {}).get(name_key) or trend_meta.get("positions") or ()
         if pos_filter_upper and positions and pos_filter_upper not in {p.upper() for p in positions}:
             continue
 
@@ -452,8 +478,11 @@ def hunt_waiver_targets(
             out_star_teammates=out_stars_by_team.get(tm.nba_team, []),
             weakest_drop_fppg=weakest_drop_fppg,
             today=today,
+            roster_pct=ros_pct,
+            roster_pct_change=ros_chg,
         )
-        if not signals:
+        is_rising_ros = ros_chg is not None and ros_chg >= 1.0 and not is_hard_out
+        if not signals and not is_rising_ros:
             continue
 
         # Category filter
@@ -464,6 +493,8 @@ def hunt_waiver_targets(
         if cat_lower == "breakout" and not ({"ROLE_SURGE", "RAMPING_UP", "PER_MIN"} & set(signals)):
             continue
         if cat_lower == "value" and "VALUE" not in signals:
+            continue
+        if cat_lower == "trending" and not ({"TRENDING_ADD", "HIGH_ROS"} & set(signals)) and not is_rising_ros:
             continue
 
         forward_fppg = _estimate_forward_fppg(tm, signals)
@@ -512,10 +543,6 @@ def hunt_waiver_targets(
         else:
             best_net_wk = round(forward_fppg * 3.3, 1)
 
-        # Skip healthy targets that are clear net downgrades unless they have a major breakout/role signal
-        if not is_stash and best_net_wk < -5.0 and "ROLE_SURGE" not in signals and "RAMPING_UP" not in signals:
-            continue
-
         # Composite hunt score blends actual simulated weekly gain + breakout/signal strength
         effective_gain_term = post_ret_wk if (is_stash and post_ret_wk is not None) else best_net_wk
         hunt_score = round(effective_gain_term + sig_bonus * 2.0, 1)
@@ -543,7 +570,18 @@ def hunt_waiver_targets(
             injury_status=injury.status if injury else "",
             return_date=injury.return_date if injury else None,
             is_injury_stash=is_stash,
+            roster_pct=ros_pct,
+            roster_pct_change=ros_chg,
         )
+        if is_rising_ros:
+            trending_pool.append(target_obj)
+
+        if not signals:
+            continue
+        # Skip healthy targets that are clear net downgrades unless they have a major breakout/role/trending signal
+        if not is_stash and best_net_wk < -5.0 and not ({"ROLE_SURGE", "RAMPING_UP", "TRENDING_ADD"} & set(signals)):
+            continue
+
         if is_stash:
             stash_targets.append(target_obj)
         else:
@@ -551,6 +589,7 @@ def hunt_waiver_targets(
 
     healthy_targets.sort(key=lambda t: (t.net_fp_week_gain, t.hunt_score), reverse=True)
     stash_targets.sort(key=lambda t: (t.post_return_fp_week_gain or t.net_fp_week_gain, t.hunt_score), reverse=True)
+    trending_pool.sort(key=lambda t: (t.roster_pct_change or 0.0, t.net_fp_week_gain, t.l5_fppg), reverse=True)
 
     return WaiverHunterResult(
         team_name=my_roster.team_name,
@@ -561,6 +600,7 @@ def hunt_waiver_targets(
         deficit_positions=tuple(sorted(deficit_positions)),
         targets=healthy_targets[:top],
         injury_stashes=stash_targets[: min(8, top)],
+        trending_adds=trending_pool[: min(10, top)],
     )
 
 
@@ -580,12 +620,15 @@ def format_waiver_hunter_report(result: WaiverHunterResult) -> str:
         drop_note,
     ]
 
+    has_ros_col = any(t.roster_pct is not None for t in result.targets)
+
     if result.targets:
         lines.append("")
         lines.append("TOP WAIVER-WIRE TARGETS (RANKED BY SCHEDULE-ADJUSTED WEEKLY GAIN):")
+        ros_hdr = f" {'Ros%(+/-)':>10}" if has_ros_col else ""
         hdr = (
             f"{'Rk':<3} {'Player':<21} {'Tm':<4} {'Pos':<4} {'Seas':>5} {'L14':>5} {'L5':>5} {'Med':>5} "
-            f"{'Min(d)':>11} {'Net/wk':>8}  {'Drop':<18}  Signals"
+            f"{'Min(d)':>11}{ros_hdr} {'Net/wk':>8}  {'Drop':<18}  Signals"
         )
         lines.append(hdr)
         lines.append("-" * len(hdr))
@@ -593,9 +636,18 @@ def format_waiver_hunter_report(result: WaiverHunterResult) -> str:
             pos_s = "/".join(t.positions)[:4] if t.positions else "-"
             min_s = f"{t.l5_min:.0f}({t.min_delta:+.1f})"
             sigs_s = ",".join(t.signals[:3])
+            if has_ros_col:
+                if t.roster_pct is not None:
+                    chg_s = f"{t.roster_pct_change:+.0f}%" if t.roster_pct_change is not None else ""
+                    ros_val_s = f" {t.roster_pct:.0f}%({chg_s})"
+                else:
+                    ros_val_s = " -"
+                ros_cell = f"{ros_val_s:>11}"
+            else:
+                ros_cell = ""
             lines.append(
                 f"{idx:<3} {t.name[:21]:<21} {t.nba_team:<4} {pos_s:<4} {t.season_fppg:>5.1f} {t.l14_fppg:>5.1f} "
-                f"{t.l5_fppg:>5.1f} {t.median_fppg:>5.1f} {min_s:>11} {t.net_fp_week_gain:>+7.1f}  "
+                f"{t.l5_fppg:>5.1f} {t.median_fppg:>5.1f} {min_s:>11}{ros_cell} {t.net_fp_week_gain:>+7.1f}  "
                 f"{t.drop_player_name[:18]:<18}  {sigs_s}"
             )
 
@@ -611,6 +663,19 @@ def format_waiver_hunter_report(result: WaiverHunterResult) -> str:
     else:
         lines.append("")
         lines.append("No healthy waiver-wire upgrades matched your filters.")
+
+    if result.trending_adds:
+        lines.append("")
+        lines.append("TRENDING ON FANTRAX (RISING %ROSTERED — GMs ACTIVELY ADDING):")
+        for idx, t in enumerate(result.trending_adds, start=1):
+            pos_s = "/".join(t.positions) if t.positions else "-"
+            ros_s = f"{t.roster_pct:.0f}%" if t.roster_pct is not None else "?"
+            chg_s = f"{t.roster_pct_change:+.0f}%" if t.roster_pct_change is not None else ""
+            lines.append(
+                f"  {idx}. {t.name} ({t.nba_team}, {pos_s}) - Ros {ros_s} ({chg_s}) | "
+                f"{t.season_fppg:.1f} Seas / {t.l5_fppg:.1f} L5 ({t.l5_min:.0f} min, {t.min_delta:+.1f}) | "
+                f"drop {t.drop_player_name} -> {t.net_fp_week_gain:+.1f} FP/wk"
+            )
 
     if result.injury_stashes:
         lines.append("")
