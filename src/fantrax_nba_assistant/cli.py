@@ -221,6 +221,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Max total waiver adds across all streaming spots (default: 2 per streaming spot)",
     )
     p_str.add_argument(
+        "--max-drop-fppg",
+        type=float,
+        default=None,
+        help="Max long-term blended FP/G allowed for auto-dropped players (default: league waiver cutline)",
+    )
+    p_str.add_argument(
         "--top",
         type=int,
         default=15,
@@ -813,6 +819,7 @@ def cmd_stream_finder(
     slots: int = 1,
     pos: str = "",
     adds: int | None = None,
+    max_drop_fppg: float | None = None,
     top: int = 15,
     fppg_source: str = "recent",
     include_dtd: bool = False,
@@ -908,6 +915,7 @@ def cmd_stream_finder(
         fppg_source=fppg_source,
         stream_slots=slots,
         max_adds=adds,
+        max_drop_fppg=max_drop_fppg,
         top=top,
         include_dtd=include_dtd,
     )
@@ -1008,6 +1016,7 @@ def main(argv: list[str] | None = None) -> int:
                 slots=args.slots,
                 pos=args.pos,
                 adds=args.adds,
+                max_drop_fppg=args.max_drop_fppg,
                 top=args.top,
                 fppg_source=args.fppg_source,
                 include_dtd=args.include_dtd,

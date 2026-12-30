@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections import Counter
 from dataclasses import dataclass, field
 from datetime import date, timedelta
+from statistics import median
 
 from fantrax_nba_assistant.balance import SimPlayer, _expand_slots, _match_day_optimal, _parse_iso_date
 from fantrax_nba_assistant.models import InjuryReport, PlayerStats, RosterStatus, TeamRoster
@@ -84,6 +85,11 @@ class StreamFinderResult:
     baseline_points: float
     total_open_slot_days: int
     stream_slots: int = 1
+    requested_stream_slots: int = 1
+    waiver_cutline_fppg: float = 0.0
+    max_drop_fppg: float = 0.0
+    protected_keepers: list[tuple[str, float]] = field(default_factory=list)
+    drop_warnings: list[str] = field(default_factory=list)
     dropped_players: list[tuple[str, float, float]] = field(default_factory=list)
     total_dropped_marginal_pts: float = 0.0
     day_availability: list[DaySlotAvailability] = field(default_factory=list)
@@ -437,6 +443,7 @@ def find_streaming_targets(
     fppg_source: str = "recent",
     stream_slots: int = 1,
     max_adds: int | None = None,
+    max_drop_fppg: float | None = None,
     min_games: int = 5,
     top: int = 15,
     include_dtd: bool = False,
@@ -555,14 +562,41 @@ def find_streaming_targets(
             )
         )
 
-    # Choose players being dropped to open `effective_slots` streaming spots
-    # (supports comma-separated --drop "Vucevic,Fears" or auto-selecting the N lowest-marginal non-IR players)
+    # Collect all rostered players across the league and compute the dynamic waiver-wire cutline
+    # (median blended FP/G of the top 10 healthy free agents -> represents "in the mix of waiver wire players")
+    rostered_keys = {normalize_player_name(e.name) for r in all_rosters.values() for e in r.entries}
+    waiver_blended_scores: list[float] = []
+    for name_key, stats in stats_by_name.items():
+        if name_key in rostered_keys:
+            continue
+        season_gp = stats.season_games_played if stats.season_games_played is not None else stats.games_played
+        if season_gp < min_games:
+            continue
+        inj = injuries_by_name.get(name_key)
+        if inj and inj.status.strip().upper() in (_HARD_OUT_STATUSES | _SOFT_INJURY_STATUSES):
+            continue
+        blended_val, _ = _resolve_fppg_and_median(stats, None, "blended")
+        if blended_val > 0:
+            waiver_blended_scores.append(blended_val)
+    waiver_blended_scores.sort(reverse=True)
+    top_waivers = waiver_blended_scores[:10]
+    waiver_cutline = round(float(median(top_waivers)), 1) if top_waivers else 25.0
+    effective_max_drop = round(max_drop_fppg, 1) if max_drop_fppg is not None else waiver_cutline
+
+    # Long-term blended FP/G per rostered player (used for keeper protection so 2-game weeks don't drop stars)
+    long_term_fppg_by_name: dict[str, float] = {}
+    for entry in my_roster.entries:
+        st_obj = stats_by_name.get(normalize_player_name(entry.name))
+        lt_val, _ = _resolve_fppg_and_median(st_obj, entry.fantrax_fppg, "blended")
+        long_term_fppg_by_name[entry.name] = lt_val
+
+    # Choose players being dropped to open streaming spots while protecting keepers above `effective_max_drop`
     drop_queries = [q.strip() for q in drop_query.split(",") if q.strip()]
-    effective_slots = max(1, stream_slots, len(drop_queries))
-    resolved_max_adds = max_adds if max_adds is not None else (2 * effective_slots)
+    requested_slots = max(1, stream_slots, len(drop_queries))
 
     dropped_sim_players: list[SimPlayer] = []
     dropped_records: list[tuple[str, float, float]] = []
+    drop_warnings: list[str] = []
     remaining_for_drop = [p for p in my_sim_players if not p.is_ir]
     working_drop_roster = list(my_sim_players)
     working_pts = baseline_mean
@@ -579,16 +613,33 @@ def find_streaming_targets(
             working_drop_roster = next_roster
             working_pts = pts_after
             remaining_for_drop = [p for p in remaining_for_drop if p.name != matched.name]
+            lt_score = long_term_fppg_by_name.get(matched.name, matched.fppg)
+            if lt_score > effective_max_drop:
+                drop_warnings.append(
+                    f"Manual drop {matched.name} ({lt_score:.1f} blended FP/G) exceeds waiver cutline "
+                    f"({effective_max_drop:.1f} FP/G) — high risk of being claimed by another GM."
+                )
 
-    while len(dropped_sim_players) < effective_slots and remaining_for_drop:
+    # Auto-drop only players whose long-term value is in the waiver-wire mix (<= effective_max_drop)
+    droppable_pool = [p for p in remaining_for_drop if long_term_fppg_by_name.get(p.name, p.fppg) <= effective_max_drop]
+    protected_keepers = sorted(
+        [
+            (p.name, long_term_fppg_by_name.get(p.name, p.fppg))
+            for p in remaining_for_drop
+            if long_term_fppg_by_name.get(p.name, p.fppg) > effective_max_drop
+        ],
+        key=lambda item: item[1],
+    )
+
+    while len(dropped_sim_players) < requested_slots and droppable_pool:
         best_drop: tuple[float, float, SimPlayer] | None = None
-        for cand_drop in remaining_for_drop:
+        for cand_drop in droppable_pool:
             without_c = [p for p in working_drop_roster if p.name != cand_drop.name]
             pts_without, _, _ = _simulate_window_totals(without_c, window_days, schedule_by_date, slots)
             marg = working_pts - pts_without
-            key_tuple = (marg, cand_drop.fppg)
+            key_tuple = (marg, long_term_fppg_by_name.get(cand_drop.name, cand_drop.fppg))
             if best_drop is None or key_tuple < (best_drop[0], best_drop[1]):
-                best_drop = (marg, cand_drop.fppg, cand_drop)
+                best_drop = (marg, key_tuple[1], cand_drop)
         if best_drop is None:
             break
         chosen_marg, _, chosen_p = best_drop
@@ -596,18 +647,27 @@ def find_streaming_targets(
         dropped_records.append((chosen_p.name, chosen_p.fppg, round(chosen_marg, 1)))
         working_drop_roster = [p for p in working_drop_roster if p.name != chosen_p.name]
         working_pts -= chosen_marg
-        remaining_for_drop = [p for p in remaining_for_drop if p.name != chosen_p.name]
+        droppable_pool = [p for p in droppable_pool if p.name != chosen_p.name]
 
+    effective_slots = len(dropped_sim_players)
+    if effective_slots < requested_slots:
+        next_up = ", ".join(f"{name} ({val:.1f})" for name, val in protected_keepers[:3])
+        next_note = f" Next-weakest protected keepers: {next_up}." if next_up else ""
+        drop_warnings.append(
+            f"Requested {requested_slots} streaming spot(s), but only {effective_slots} rostered player(s) "
+            f"are at/below the waiver cutline (<= {effective_max_drop:.1f} blended FP/G).{next_note} "
+            "Use --max-drop-fppg or --drop to override."
+        )
+
+    resolved_max_adds = max_adds if max_adds is not None else (2 * max(1, effective_slots))
     dropped_player = dropped_sim_players[0] if dropped_sim_players else None
     dropped_marginal = dropped_records[0][2] if dropped_records else 0.0
     total_dropped_marginal = round(baseline_mean - working_pts, 1)
 
-    # Single-add table compares 1-for-1 (dropping the first/weakest drop -> adding 1 free agent)
+    # Single-add table compares 1-for-1 (dropping the first/weakest safe drop, or open spot if none droppable)
     base_without_first_drop = [p for p in my_sim_players if dropped_player is None or p.name != dropped_player.name]
     base_without_all_drops = working_drop_roster
 
-    # Collect all rostered players across the league
-    rostered_keys = {normalize_player_name(e.name) for r in all_rosters.values() for e in r.entries}
     pos_filter_upper = position_filter.strip().upper()
 
     # Evaluate every healthy unrostered NBA player with games in the window
@@ -690,17 +750,20 @@ def find_streaming_targets(
 
     candidates.sort(key=lambda c: (c.net_fpts_added, c.usable_games, c.fppg), reverse=True)
 
-    # Optimal multi-slot / multi-add streaming chain across the window
-    chain_steps, chain_net, chain_usable = _build_multi_slot_streaming_plan(
-        base_without_drops=base_without_all_drops,
-        baseline_points=baseline_mean,
-        window_days=window_days,
-        schedule_by_date=schedule_by_date,
-        slots=slots,
-        pool=waiver_sim_pool,
-        stream_slots=effective_slots,
-        max_adds=resolved_max_adds,
-    )
+    # Optimal multi-slot / multi-add streaming chain across the window (only when >= 1 safe streaming spot exists)
+    if effective_slots > 0:
+        chain_steps, chain_net, chain_usable = _build_multi_slot_streaming_plan(
+            base_without_drops=base_without_all_drops,
+            baseline_points=baseline_mean,
+            window_days=window_days,
+            schedule_by_date=schedule_by_date,
+            slots=slots,
+            pool=waiver_sim_pool,
+            stream_slots=effective_slots,
+            max_adds=resolved_max_adds,
+        )
+    else:
+        chain_steps, chain_net, chain_usable = [], 0.0, 0
 
     return StreamFinderResult(
         team_name=my_roster.team_name,
@@ -714,6 +777,11 @@ def find_streaming_targets(
         baseline_points=round(baseline_mean, 1),
         total_open_slot_days=sum(len(d.open_slots) for d in day_availability),
         stream_slots=effective_slots,
+        requested_stream_slots=requested_slots,
+        waiver_cutline_fppg=waiver_cutline,
+        max_drop_fppg=effective_max_drop,
+        protected_keepers=protected_keepers,
+        drop_warnings=drop_warnings,
         dropped_players=dropped_records,
         total_dropped_marginal_pts=total_dropped_marginal,
         day_availability=day_availability,
@@ -734,20 +802,31 @@ def format_stream_finder_report(result: StreamFinderResult) -> str:
         )
     elif result.dropped_player_name:
         drop_note = (
-            f"Streaming slot via dropping: {result.dropped_player_name} "
+            f"Streaming 1 spot via dropping: {result.dropped_player_name} "
             f"({result.dropped_player_fppg:.1f} FP/G, {result.dropped_player_marginal_pts:.1f} marg pts in window)"
         )
     else:
-        drop_note = "Streaming into open roster spot (no drop needed)"
+        drop_note = (
+            f"No rostered players are at/below the waiver cutline (<= {result.max_drop_fppg:.1f} blended FP/G) — "
+            "showing raw addition value into an open spot"
+        )
+
+    cutline_note = f"Waiver-wire drop guard: <= {result.max_drop_fppg:.1f} blended FP/G"
+    if abs(result.max_drop_fppg - result.waiver_cutline_fppg) > 0.05:
+        cutline_note += f" (override; league waiver mix = {result.waiver_cutline_fppg:.1f})"
+    else:
+        cutline_note += " (auto: median of top 10 healthy free agents)"
 
     lines = [
         f"Waiver Streaming Optimizer: {result.team_name} ({result.window_label})",
         f"Projection model: {result.fppg_source} FP/G | Baseline window output: {result.baseline_points:.1f} FPTS | "
         f"Open active slot-days: {result.total_open_slot_days}",
+        cutline_note,
         drop_note,
-        "",
-        "OPEN ACTIVE SLOTS BY DAY:",
     ]
+    for warn in result.drop_warnings:
+        lines.append(f"  [!] {warn}")
+    lines.extend(["", "OPEN ACTIVE SLOTS BY DAY:"])
 
     for d in result.day_availability:
         if d.open_slots:

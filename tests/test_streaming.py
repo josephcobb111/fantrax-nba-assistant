@@ -157,3 +157,48 @@ def test_stream_finder_2_slots_avoids_duplicates_and_respects_daily_limits():
     report = format_stream_finder_report(res)
     assert "OPTIMAL 2-SLOT STREAMING CHAIN (4 adds, 4 usable games -> +116.0 net FPTS" in report
     assert "Spot 1" in report and "Spot 2" in report
+
+
+def test_stream_finder_protects_keepers_above_waiver_cutline():
+    # Waiver pool median blended FP/G is ~26.0.
+    # Roster has 1 weak waiver-tier player (19.0 FP/G) and 1 keeper (34.0 FP/G) who happens to have 0 games this week!
+    # Requesting --slots 2 MUST drop only Weak Guy (19.0) and protect Keeper Star (34.0) with a clear warning.
+    my_roster = TeamRoster(
+        team_id="me",
+        team_name="Keeper Squad",
+        period=11,
+        entries=[
+            RosterEntry("p1", "Keeper Star", "T9", "F", ("F",), RosterStatus.ACTIVE),
+            RosterEntry("p2", "Weak Guy", "T1", "C", ("C",), RosterStatus.RESERVE),
+        ],
+    )
+    stats = {
+        "keeper star": PlayerStats("Keeper Star", "T9", 14, season_games_played=20, season_fppg=34.0, recent_fppg=34.0),
+        "weak guy": PlayerStats("Weak Guy", "T1", 14, season_games_played=20, season_fppg=19.0, recent_fppg=19.0),
+        "waiver a": PlayerStats("Waiver A", "T2", 14, season_games_played=20, season_fppg=27.0, recent_fppg=27.0),
+        "waiver b": PlayerStats("Waiver B", "T3", 14, season_games_played=20, season_fppg=25.0, recent_fppg=25.0),
+    }
+    window = [date(2026, 12, 29), date(2026, 12, 31)]
+    schedule = {date(2026, 12, 29): {"T2"}, date(2026, 12, 31): {"T3"}}
+
+    res = find_streaming_targets(
+        my_roster=my_roster,
+        all_rosters={"me": my_roster},
+        stats_by_name=stats,
+        injuries_by_name={},
+        schedule_by_date=schedule,
+        window_days=window,
+        active_limits={"F": 2, "C": 2},
+        player_positions_by_name={"waiver a": ("F",), "waiver b": ("F",)},
+        stream_slots=2,
+    )
+
+    assert res.waiver_cutline_fppg == 26.0
+    assert res.stream_slots == 1  # Capped at 1 because Keeper Star is protected!
+    assert [name for name, _, _ in res.dropped_players] == ["Weak Guy"]
+    assert any(name == "Keeper Star" for name, _ in res.protected_keepers)
+    assert any("Keeper Star" in w for w in res.drop_warnings)
+
+    report = format_stream_finder_report(res)
+    assert "Waiver-wire drop guard: <= 26.0 blended FP/G" in report
+    assert "Protected keepers" in report or "protected keepers" in report
