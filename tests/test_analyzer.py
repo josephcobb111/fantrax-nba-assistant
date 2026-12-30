@@ -363,3 +363,32 @@ def test_daily_auto_roster_skips_injured_starter_without_replacement():
     )
     assert not audit.has_alerts
     assert audit.issues == []
+
+
+def test_weekly_lineup_report_shows_median_alongside_average():
+    from fantrax_nba_assistant.analyzer import analyze_weekly_lineups, format_weekly_lineup_report
+
+    roster = TeamRoster(
+        team_id="t1",
+        team_name="Median Lineup",
+        period=71,
+        period_label="Tue Dec 29",
+        entries=[
+            RosterEntry("p1", "Cold Starter", "ATL", "G", ("G",), RosterStatus.ACTIVE, opponent="vs CHI", has_game=True),
+            RosterEntry("p2", "Hot Bench", "BOS", "G", ("G",), RosterStatus.RESERVE, opponent="vs NYK", has_game=True),
+        ],
+    )
+    stats = {
+        "cold starter": PlayerStats("Cold Starter", "ATL", 14, recent_fppg=25.0, recent_median_fpts=22.0),
+        "hot bench": PlayerStats("Hot Bench", "BOS", 14, recent_fppg=38.0, recent_median_fpts=35.5),
+    }
+    res = analyze_weekly_lineups(
+        daily_rosters=[roster],
+        stats_by_name=stats,
+        injuries_by_name={},
+        scoring=DEFAULT_SCORING,
+        analysis_config=AnalysisConfig(min_daily_fppg_upgrade=2.0),
+    )
+    report = format_weekly_lineup_report(res)
+    assert "38.0 FP/G, med 35.5" in report
+    assert "25.0 FP/G, med 22.0" in report

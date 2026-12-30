@@ -250,6 +250,7 @@ def build_volatility_summary(
             games=("FPTS", "count"),
             avg_min=("MIN", "mean"),
             mean_fpts=("FPTS", "mean"),
+            median_fpts=("FPTS", "median"),
             std_fpts=("FPTS", "std"),
             p10_fpts=("FPTS", lambda s: float(s.quantile(0.10))),
             p90_fpts=("FPTS", lambda s: float(s.quantile(0.90))),
@@ -285,6 +286,7 @@ def summarize_player_game_logs(
 
         season_gp = int(len(group))
         season_fppg = float(group["FPTS"].mean())
+        season_median_fpts = float(group["FPTS"].median())
         std_fpts = float(group["FPTS"].std(ddof=1)) if season_gp > 1 else 0.0
         p10_fpts = float(group["FPTS"].quantile(0.10))
         p90_fpts = float(group["FPTS"].quantile(0.90))
@@ -295,6 +297,7 @@ def summarize_player_game_logs(
         recent = group.tail(lookback_games) if lookback_games > 0 else group
         recent_gp = int(len(recent))
         recent_fppg = float(recent["FPTS"].mean())
+        recent_median_fpts = float(recent["FPTS"].median())
         latest_team = normalize_team_abbrev(str(group["TEAM_ABBREVIATION"].iloc[-1]))
 
         key = normalize_player_name(name_str)
@@ -316,7 +319,9 @@ def summarize_player_game_logs(
             fta=float(recent["FTA"].mean()),
             season_games_played=season_gp,
             season_fppg=round(season_fppg, 2),
+            season_median_fpts=round(season_median_fpts, 2),
             recent_fppg=round(recent_fppg, 2),
+            recent_median_fpts=round(recent_median_fpts, 2),
             std_fpts=round(std_fpts, 2),
             p10_fpts=round(p10_fpts, 2),
             p90_fpts=round(p90_fpts, 2),

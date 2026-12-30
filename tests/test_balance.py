@@ -196,3 +196,35 @@ def test_balance_return_date_aware_keeps_dropped_player_until_ir_returns():
     assert any("2027-01-05: auto-drop Guard Five" in ev for ev in res.timeline_events)
     # Counterfactual G -> F swap must target a healthy full-window Guard, NOT the late-returning IR star
     assert res.scenarios and res.scenarios[0].candidate_out_name != "IR Star Guard"
+
+
+def test_balance_report_displays_player_median():
+    roster = TeamRoster(
+        team_id="t1",
+        team_name="Median Squad",
+        period=1,
+        entries=[RosterEntry("g1", "Guard One", "T1", "G", ("G",), RosterStatus.ACTIVE)],
+    )
+    stats = {
+        "guard one": PlayerStats(
+            "Guard One",
+            "T1",
+            14,
+            recent_fppg=42.0,
+            recent_median_fpts=36.5,
+            season_fppg=40.0,
+            season_median_fpts=35.0,
+        )
+    }
+    res = analyze_roster_balance(
+        roster=roster,
+        stats_by_name=stats,
+        injuries_by_name={},
+        daily_playing_teams=[{"T1"} for _ in range(7)],
+        active_limits={"G": 1},
+        target_roster={"G": 1},
+    )
+    assert res.players[0].median_fppg == 36.5
+    report = format_balance_report(res)
+    assert "Med" in report
+    assert "36.5" in report

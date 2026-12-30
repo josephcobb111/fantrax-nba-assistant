@@ -23,6 +23,8 @@ class TradePlayerProfile:
     p10_fpts: float
     p90_fpts: float
     cv_fpts_pct: float
+    season_median_fpts: float = 0.0
+    recent_median_fpts: float = 0.0
     injury: InjuryReport | None = None
     owner_team_id: str = ""
     owner_team_name: str = ""
@@ -66,6 +68,10 @@ class TradeAssessment:
     waiver_pickups: list[TradePlayerProfile] = field(default_factory=list)
     drop_candidates: list[TradePlayerProfile] = field(default_factory=list)
     counters: list[CounterOfferSuggestion] = field(default_factory=list)
+    give_median_total: float = 0.0
+    get_median_total: float = 0.0
+    median_delta: float = 0.0
+    adjusted_median_delta: float = 0.0
 
 
 def resolve_player_name(
@@ -161,6 +167,8 @@ def build_player_profile(
         else (entry.fantrax_fppg if (entry and entry.fantrax_fppg is not None) else 0.0)
     )
     recent_fppg = stats.recent_fppg if (stats and stats.recent_fppg is not None) else season_fppg
+    season_median = stats.season_median_fpts if (stats and stats.season_median_fpts is not None) else season_fppg
+    recent_median = stats.recent_median_fpts if (stats and stats.recent_median_fpts is not None) else recent_fppg
     blended = round(0.5 * season_fppg + 0.5 * recent_fppg, 2)
 
     return TradePlayerProfile(
@@ -175,6 +183,8 @@ def build_player_profile(
         p10_fpts=round(stats.p10_fpts, 1) if (stats and stats.p10_fpts is not None) else 0.0,
         p90_fpts=round(stats.p90_fpts, 1) if (stats and stats.p90_fpts is not None) else 0.0,
         cv_fpts_pct=round(stats.cv_fpts_pct, 1) if (stats and stats.cv_fpts_pct is not None) else 0.0,
+        season_median_fpts=round(season_median, 2),
+        recent_median_fpts=round(recent_median, 2),
         injury=injury,
         owner_team_id=owner.team_id if owner else "",
         owner_team_name=owner.team_name if owner else "",
@@ -331,6 +341,10 @@ def evaluate_trade(
     get_recent = round(sum(p.recent_fppg for p in get_players), 2)
     recent_delta = round(get_recent - give_recent, 2)
 
+    give_median = round(sum(p.season_median_fpts for p in give_players), 2)
+    get_median = round(sum(p.season_median_fpts for p in get_players), 2)
+    median_delta = round(get_median - give_median, 2)
+
     my_roster = (rosters or {}).get(my_team_id) if my_team_id else None
 
     # Positional impact on your non-IR roster
@@ -381,24 +395,30 @@ def evaluate_trade(
         rep_fppg = round(replacement_fppg, 2)
         adjusted_season_delta = round(season_delta + slot_diff * rep_fppg, 2)
         adjusted_recent_delta = round(recent_delta + slot_diff * rep_fppg, 2)
+        adjusted_median_delta = round(median_delta + slot_diff * rep_fppg, 2)
     elif slot_diff > 0 and len(waiver_pickups) >= slot_diff:
         chosen_waivers = waiver_pickups[:slot_diff]
         waiver_season_add = sum(p.season_fppg for p in chosen_waivers)
         waiver_recent_add = sum(p.recent_fppg for p in chosen_waivers)
+        waiver_median_add = sum(p.season_median_fpts for p in chosen_waivers)
         rep_fppg = round(sum(p.blended_fppg for p in chosen_waivers) / slot_diff, 2)
         adjusted_season_delta = round(season_delta + waiver_season_add, 2)
         adjusted_recent_delta = round(recent_delta + waiver_recent_add, 2)
+        adjusted_median_delta = round(median_delta + waiver_median_add, 2)
     elif slot_diff < 0 and len(drop_candidates) >= abs(slot_diff):
         chosen_drops = drop_candidates[: abs(slot_diff)]
         drop_season_cost = sum(p.season_fppg for p in chosen_drops)
         drop_recent_cost = sum(p.recent_fppg for p in chosen_drops)
+        drop_median_cost = sum(p.season_median_fpts for p in chosen_drops)
         rep_fppg = round(sum(p.blended_fppg for p in chosen_drops) / abs(slot_diff), 2)
         adjusted_season_delta = round(season_delta - drop_season_cost, 2)
         adjusted_recent_delta = round(recent_delta - drop_recent_cost, 2)
+        adjusted_median_delta = round(median_delta - drop_median_cost, 2)
     else:
         rep_fppg = estimate_replacement_fppg(my_roster, stats_by_name)
         adjusted_season_delta = round(season_delta + slot_diff * rep_fppg, 2)
         adjusted_recent_delta = round(recent_delta + slot_diff * rep_fppg, 2)
+        adjusted_median_delta = round(median_delta + slot_diff * rep_fppg, 2)
 
     # Best player in the deal
     best_give = max(give_players, key=lambda p: p.blended_fppg)
@@ -488,6 +508,10 @@ def evaluate_trade(
         waiver_pickups=waiver_pickups,
         drop_candidates=drop_candidates,
         counters=counters,
+        give_median_total=give_median,
+        get_median_total=get_median,
+        median_delta=median_delta,
+        adjusted_median_delta=adjusted_median_delta,
     )
 
 
@@ -680,11 +704,15 @@ def format_trade_report(assessment: TradeAssessment) -> str:
     partner_hdr = f" with {assessment.partner_team_name}" if assessment.partner_team_name else ""
     slot_diff = len(assessment.give_players) - len(assessment.get_players)
 
+    header = (
+        f"{'Side':<5} {'Player':<22} {'Pos':<4} {'GP':>3} {'Seas':>6} {'Med':>6} {'L14':>6} "
+        f"{'FP/M':>6} {'P10':>5} {'P90':>5} {'CV%':>5}  Injury"
+    )
     lines = [
         f"Trade Assessment{partner_hdr}: {assessment.verdict}",
         "",
-        f"{'Side':<5} {'Player':<22} {'Pos':<4} {'GP':>3} {'Seas':>6} {'L14':>6} {'FP/M':>6} {'P10':>5} {'P90':>5} {'CV%':>5}  Injury",
-        "-" * 88,
+        header,
+        "-" * 95,
     ]
 
     for side_lbl, group in [("GIVE", assessment.give_players), ("GET", assessment.get_players)]:
@@ -693,14 +721,15 @@ def format_trade_report(assessment: TradeAssessment) -> str:
             inj_str = p.injury.status if p.injury else "-"
             lines.append(
                 f"{side_lbl:<5} {p.name[:22]:<22} {pos_str:<4} {p.season_gp:>3} "
-                f"{p.season_fppg:>6.2f} {p.recent_fppg:>6.2f} {p.mean_fpm:>6.3f} "
+                f"{p.season_fppg:>6.2f} {p.season_median_fpts:>6.2f} {p.recent_fppg:>6.2f} {p.mean_fpm:>6.3f} "
                 f"{p.p10_fpts:>5.1f} {p.p90_fpts:>5.1f} {p.cv_fpts_pct:>5.1f}  {inj_str}"
             )
         if side_lbl == "GIVE":
             lines.append(
-                f"{'':<5} {'TOTAL GIVE':<22} {'':<4} {'':>3} " f"{assessment.give_season_total:>6.2f} {assessment.give_recent_total:>6.2f}"
+                f"{'':<5} {'TOTAL GIVE':<22} {'':<4} {'':>3} "
+                f"{assessment.give_season_total:>6.2f} {assessment.give_median_total:>6.2f} {assessment.give_recent_total:>6.2f}"
             )
-            lines.append("-" * 88)
+            lines.append("-" * 95)
         else:
             # Show the top waiver pickup(s) inline right under GET for uneven consolidation trades
             if slot_diff > 0 and len(assessment.waiver_pickups) >= slot_diff:
@@ -709,15 +738,19 @@ def format_trade_report(assessment: TradeAssessment) -> str:
                     inj_str = pickup.injury.status if pickup.injury else "-"
                     lines.append(
                         f"{'+ADD':<5} {pickup.name[:22]:<22} {pos_str:<4} {pickup.season_gp:>3} "
-                        f"{pickup.season_fppg:>6.2f} {pickup.recent_fppg:>6.2f} {pickup.mean_fpm:>6.3f} "
-                        f"{pickup.p10_fpts:>5.1f} {pickup.p90_fpts:>5.1f} {pickup.cv_fpts_pct:>5.1f}  {inj_str}"
+                        f"{pickup.season_fppg:>6.2f} {pickup.season_median_fpts:>6.2f} {pickup.recent_fppg:>6.2f} "
+                        f"{pickup.mean_fpm:>6.3f} {pickup.p10_fpts:>5.1f} {pickup.p90_fpts:>5.1f} {pickup.cv_fpts_pct:>5.1f}  {inj_str}"
                     )
             lines.append(
-                f"{'':<5} {'TOTAL GET':<22} {'':<4} {'':>3} " f"{assessment.get_season_total:>6.2f} {assessment.get_recent_total:>6.2f}"
+                f"{'':<5} {'TOTAL GET':<22} {'':<4} {'':>3} "
+                f"{assessment.get_season_total:>6.2f} {assessment.get_median_total:>6.2f} {assessment.get_recent_total:>6.2f}"
             )
 
-    lines.append("=" * 88)
-    lines.append(f"NET DELTA (Raw):      {assessment.season_delta:+.2f} Season FP/G | {assessment.recent_delta:+.2f} L14 FP/G")
+    lines.append("=" * 95)
+    lines.append(
+        f"NET DELTA (Raw):      {assessment.season_delta:+.2f} Season FP/G | "
+        f"{assessment.median_delta:+.2f} Med(P50) | {assessment.recent_delta:+.2f} L14 FP/G"
+    )
     if slot_diff != 0:
         if slot_diff > 0 and len(assessment.waiver_pickups) >= slot_diff:
             label = f"incl. {' + '.join(p.name for p in assessment.waiver_pickups[:slot_diff])}"
@@ -727,7 +760,7 @@ def format_trade_report(assessment: TradeAssessment) -> str:
             label = f"repl. {assessment.replacement_fppg:.1f} FP/G"
         lines.append(
             f"NET DELTA (Adjusted): {assessment.adjusted_season_delta:+.2f} Season FP/G | "
-            f"{assessment.adjusted_recent_delta:+.2f} L14 FP/G ({label})"
+            f"{assessment.adjusted_median_delta:+.2f} Med(P50) | {assessment.adjusted_recent_delta:+.2f} L14 FP/G ({label})"
         )
 
     lines.append("")
@@ -743,7 +776,7 @@ def format_trade_report(assessment: TradeAssessment) -> str:
             inj_note = f" [{p.injury.status}]" if p.injury else ""
             lines.append(
                 f"  {idx}. {p.name} ({p.nba_team}, {pos_str}) - "
-                f"{p.season_fppg:.1f} Seas / {p.recent_fppg:.1f} L14 | "
+                f"{p.season_fppg:.1f} Seas / {p.season_median_fpts:.1f} Med / {p.recent_fppg:.1f} L14 | "
                 f"{p.mean_fpm:.2f} FP/M | P10 {p.p10_fpts:.1f} | {p.season_gp}g{inj_note}"
             )
 
@@ -753,7 +786,10 @@ def format_trade_report(assessment: TradeAssessment) -> str:
         lines.append(f"SUGGESTED DROP CANDIDATES ({n_drops} slot{'s' if n_drops > 1 else ''} needed):")
         for idx, p in enumerate(assessment.drop_candidates, start=1):
             pos_str = "/".join(p.positions) if p.positions else "-"
-            lines.append(f"  {idx}. {p.name} ({p.nba_team}, {pos_str}) - " f"{p.season_fppg:.1f} Seas / {p.recent_fppg:.1f} L14")
+            lines.append(
+                f"  {idx}. {p.name} ({p.nba_team}, {pos_str}) - "
+                f"{p.season_fppg:.1f} Seas / {p.season_median_fpts:.1f} Med / {p.recent_fppg:.1f} L14"
+            )
 
     if assessment.counters:
         lines.append("")

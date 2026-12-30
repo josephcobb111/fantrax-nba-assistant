@@ -105,7 +105,9 @@ class PlayerStats:
     fta: float = 0.0
     season_games_played: int | None = None
     season_fppg: float | None = None
+    season_median_fpts: float | None = None
     recent_fppg: float | None = None
+    recent_median_fpts: float | None = None
     std_fpts: float | None = None
     p10_fpts: float | None = None
     p90_fpts: float | None = None
@@ -152,6 +154,7 @@ class PlayerEvaluation:
     projected_points: float
     games_sample: int
     injury: InjuryReport | None = None
+    median_fppg: float | None = None
 
     @property
     def is_out(self) -> bool:

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, timedelta
 from statistics import median
 
@@ -21,6 +21,7 @@ class SimPlayer:
     primary_pos: str
     eligible_positions: tuple[str, ...]
     fppg: float
+    median_fppg: float | None = None
     is_ir: bool = False
     is_out: bool = False
     available_from: date | None = None
@@ -62,6 +63,7 @@ class PlayerUtilization:
     stranded_fp_week: float
     marginal_fp_week: float
     is_ir: bool = False
+    median_fppg: float | None = None
 
 
 @dataclass(frozen=True)
@@ -96,6 +98,7 @@ class RebalanceScenario:
     waiver_pickup_name: str = ""
     waiver_pickup_fppg: float = 0.0
     waiver_gain_fp_week: float | None = None
+    waiver_pickup_median_fppg: float | None = None
 
 
 @dataclass(frozen=True)
@@ -329,16 +332,23 @@ def analyze_roster_balance(
         is_hard_out = injury is not None and injury.status.strip().upper() in out_statuses
 
         fppg = 0.0
+        median_fppg: float | None = None
         if fppg_source == "season" and stats and stats.season_fppg is not None:
             fppg = stats.season_fppg
+            median_fppg = stats.season_median_fpts
         elif fppg_source == "fantrax" and entry.fantrax_fppg is not None:
             fppg = entry.fantrax_fppg
+            median_fppg = stats.season_median_fpts if stats else None
         elif stats and stats.recent_fppg is not None:
             fppg = stats.recent_fppg
+            median_fppg = stats.recent_median_fpts if stats.recent_median_fpts is not None else stats.season_median_fpts
         elif stats and stats.season_fppg is not None:
             fppg = stats.season_fppg
+            median_fppg = stats.season_median_fpts
         elif entry.fantrax_fppg is not None:
             fppg = entry.fantrax_fppg
+        if median_fppg is not None:
+            median_fppg = round(median_fppg, 2)
 
         primary = entry.eligible_positions[0] if entry.eligible_positions else entry.slot_position
         eligible = entry.eligible_positions if entry.eligible_positions else ((primary,) if primary else ())
@@ -361,6 +371,7 @@ def analyze_roster_balance(
                             primary_pos=primary,
                             eligible_positions=eligible,
                             fppg=round(fppg, 2),
+                            median_fppg=median_fppg,
                             is_ir=True,
                             is_out=False,
                             available_from=eff_ret,
@@ -375,6 +386,7 @@ def analyze_roster_balance(
                             primary_pos=primary,
                             eligible_positions=eligible,
                             fppg=round(fppg, 2),
+                            median_fppg=median_fppg,
                             is_ir=True,
                             is_out=False,
                             available_from=base_date,
@@ -396,6 +408,7 @@ def analyze_roster_balance(
                             primary_pos=primary,
                             eligible_positions=eligible,
                             fppg=round(fppg, 2),
+                            median_fppg=median_fppg,
                             is_ir=False,
                             is_out=False,
                             available_from=eff_ret,
@@ -413,6 +426,7 @@ def analyze_roster_balance(
                             primary_pos=primary,
                             eligible_positions=eligible,
                             fppg=round(fppg, 2),
+                            median_fppg=median_fppg,
                             is_ir=False,
                             is_out=True,
                         )
@@ -425,6 +439,7 @@ def analyze_roster_balance(
                         primary_pos=primary,
                         eligible_positions=eligible,
                         fppg=round(fppg, 2),
+                        median_fppg=median_fppg,
                         is_ir=False,
                         is_out=False,
                     )
@@ -442,6 +457,7 @@ def analyze_roster_balance(
                     primary_pos=primary,
                     eligible_positions=eligible,
                     fppg=round(fppg, 2),
+                    median_fppg=median_fppg,
                     is_ir=is_ir,
                     is_out=(not include_ir and is_hard_out),
                     available_from=base_date if is_ir else None,
@@ -465,19 +481,7 @@ def analyze_roster_balance(
         updated_players: list[SimPlayer] = []
         for p in sim_players:
             if normalize_player_name(p.name) in explicit_drop_set:
-                updated_players.append(
-                    SimPlayer(
-                        name=p.name,
-                        nba_team=p.nba_team,
-                        primary_pos=p.primary_pos,
-                        eligible_positions=p.eligible_positions,
-                        fppg=p.fppg,
-                        is_ir=p.is_ir,
-                        is_out=p.is_out,
-                        available_from=p.available_from,
-                        dropped_on=drop_date,
-                    )
-                )
+                updated_players.append(replace(p, dropped_on=drop_date))
                 date_note = f" on {drop_date.isoformat()}" if drop_date > base_date else ""
                 dropped_notes.append(f"{p.name} (manual{date_note})")
                 if drop_date > base_date:
@@ -532,24 +536,7 @@ def analyze_roster_balance(
                 if lowest_player is None:
                     break
 
-                sim_players = [
-                    (
-                        SimPlayer(
-                            name=p.name,
-                            nba_team=p.nba_team,
-                            primary_pos=p.primary_pos,
-                            eligible_positions=p.eligible_positions,
-                            fppg=p.fppg,
-                            is_ir=p.is_ir,
-                            is_out=p.is_out,
-                            available_from=p.available_from,
-                            dropped_on=event_date,
-                        )
-                        if p.name == lowest_player.name
-                        else p
-                    )
-                    for p in sim_players
-                ]
+                sim_players = [replace(p, dropped_on=event_date) if p.name == lowest_player.name else p for p in sim_players]
                 date_note = f" on {event_date.isoformat()}" if event_date > base_date else ""
                 dropped_notes.append(
                     f"{lowest_player.name} ({lowest_player.primary_pos}, auto-dropped{date_note} at {lowest_marginal:.1f} marg FP/wk)"
@@ -597,6 +584,7 @@ def analyze_roster_balance(
                 stranded_fp_week=round(m["stranded"] / weeks, 1),
                 marginal_fp_week=marginal_wk,
                 is_ir=p.is_ir,
+                median_fppg=p.median_fppg,
             )
         )
 
@@ -694,6 +682,7 @@ def analyze_roster_balance(
 
             waiver_name = ""
             waiver_fppg = 0.0
+            waiver_median_fppg: float | None = None
             waiver_gain: float | None = None
             if all_rosters:
                 waiver_pool: list[TradePlayerProfile] = find_best_waiver_pickups(
@@ -709,6 +698,7 @@ def analyze_roster_balance(
                     best_w = pos_waivers[0]
                     waiver_name = best_w.name
                     waiver_fppg = best_w.recent_fppg if fppg_source == "recent" else best_w.season_fppg
+                    waiver_median_fppg = best_w.recent_median_fpts if fppg_source == "recent" else best_w.season_median_fpts
                     removed_obj = next((p for p in active_sim_players if p.name == weakest.name), None)
                     without_weakest = [p for p in active_sim_players if p.name != weakest.name]
                     w_sim = SimPlayer(
@@ -717,6 +707,7 @@ def analyze_roster_balance(
                         primary_pos=to_pos,
                         eligible_positions=best_w.positions or (to_pos,),
                         fppg=waiver_fppg,
+                        median_fppg=waiver_median_fppg,
                         dropped_on=removed_obj.dropped_on if removed_obj else None,
                     )
                     w_cap, _, _, _ = simulate_schedule(without_weakest + [w_sim], daily_playing_teams, limits, start_date=base_date)
@@ -735,6 +726,7 @@ def analyze_roster_balance(
                     waiver_pickup_name=waiver_name,
                     waiver_pickup_fppg=waiver_fppg,
                     waiver_gain_fp_week=waiver_gain,
+                    waiver_pickup_median_fppg=waiver_median_fppg,
                 )
             )
 
@@ -801,12 +793,13 @@ def format_balance_report(result: BalanceAnalysisResult) -> str:
 
     lines.append("")
     lines.append("PER-PLAYER UTILIZATION & TRUE MARGINAL VALUE:")
-    lines.append(f"{'Pos':<4} {'Player':<22} {'Raw':>6} {'Eff':>6} {'Start%':>7} {'Benched':>7} {'Marg/wk':>8}")
-    lines.append("-" * 68)
+    lines.append(f"{'Pos':<4} {'Player':<22} {'Avg':>6} {'Med':>6} {'Eff':>6} {'Start%':>7} {'Benched':>7} {'Marg/wk':>8}")
+    lines.append("-" * 75)
     for u in result.players:
         ir_tag = " [IR]" if u.is_ir else ""
+        med_str = f"{u.median_fppg:>6.1f}" if u.median_fppg is not None else f"{'-':>6}"
         lines.append(
-            f"{u.primary_pos:<4} {(u.name + ir_tag)[:22]:<22} {u.raw_fppg:>6.1f} {u.effective_fppg:>6.1f} "
+            f"{u.primary_pos:<4} {(u.name + ir_tag)[:22]:<22} {u.raw_fppg:>6.1f} {med_str} {u.effective_fppg:>6.1f} "
             f"{u.utilization_pct:>6.1f}% {u.benched_games:>7} {u.marginal_fp_week:>8.1f}"
         )
 
@@ -829,9 +822,10 @@ def format_balance_report(result: BalanceAnalysisResult) -> str:
                     f"    Breakeven {sc.to_pos}: {sc.breakeven_fppg:.1f} FP/G " "(no positional penalty; keep best player available)"
                 )
             if sc.waiver_pickup_name and sc.waiver_gain_fp_week is not None:
+                med_note = f" / {sc.waiver_pickup_median_fppg:.1f} med" if sc.waiver_pickup_median_fppg is not None else ""
                 lines.append(
                     f"    Best waiver {sc.to_pos} right now: {sc.waiver_pickup_name} "
-                    f"({sc.waiver_pickup_fppg:.1f} FP/G) -> {sc.waiver_gain_fp_week:+.1f} FP/wk net"
+                    f"({sc.waiver_pickup_fppg:.1f} avg{med_note} FP/G) -> {sc.waiver_gain_fp_week:+.1f} FP/wk net"
                 )
 
     return "\n".join(lines)

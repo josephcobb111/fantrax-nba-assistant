@@ -173,7 +173,35 @@ def test_score_game_logs_milestone_bonuses_and_volatility():
     jokic = stats["nikola jokic"]
     assert jokic.season_games_played == 2
     assert jokic.season_fppg == 64.1
+    assert jokic.season_median_fpts == 64.1
     assert jokic.recent_fppg == 68.75
+    assert jokic.recent_median_fpts == 68.75
+
+
+def test_median_differs_from_mean_on_skewed_game_logs():
+    import pandas as pd
+
+    from fantrax_nba_assistant.nba_stats import build_volatility_summary, score_game_logs, summarize_player_game_logs
+
+    # Simple 1 pt per PTS scoring so FPTS == PTS: [10, 20, 90] -> mean = 40.0, median (P50) = 20.0
+    logs = pd.DataFrame(
+        [
+            {"PLAYER_NAME": "Boom Bust", "TEAM_ABBREVIATION": "ATL", "GAME_DATE": "2026-11-01", "MIN": 30, "PTS": 10},
+            {"PLAYER_NAME": "Boom Bust", "TEAM_ABBREVIATION": "ATL", "GAME_DATE": "2026-11-03", "MIN": 30, "PTS": 20},
+            {"PLAYER_NAME": "Boom Bust", "TEAM_ABBREVIATION": "ATL", "GAME_DATE": "2026-11-05", "MIN": 30, "PTS": 90},
+        ]
+    )
+    scored = score_game_logs(logs, {"PTS": 1.0})
+    summary = build_volatility_summary(scored, min_games=3)
+    assert summary.loc["Boom Bust", "mean_fpts"] == 40.0
+    assert summary.loc["Boom Bust", "median_fpts"] == 20.0
+
+    stats = summarize_player_game_logs(scored, lookback_games=3)
+    bb = stats["boom bust"]
+    assert bb.season_fppg == 40.0
+    assert bb.season_median_fpts == 20.0
+    assert bb.recent_fppg == 40.0
+    assert bb.recent_median_fpts == 20.0
 
 
 def test_espn_gamelog_parsing_and_auto_fallback_on_nba_timeout():

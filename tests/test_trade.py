@@ -362,3 +362,39 @@ def test_counters_never_downgrade_already_favorable_trade():
     assert assessment.verdict == "STRONG ACCEPT"
     # Must NOT suggest downgrading Amen Thompson to Weak Partner Player
     assert assessment.counters == []
+
+
+def test_trade_report_tracks_and_displays_median_delta():
+    stats = {
+        "boom player": PlayerStats(
+            "Boom Player",
+            "ATL",
+            14,
+            season_games_played=20,
+            season_fppg=40.0,
+            season_median_fpts=32.0,
+            recent_fppg=40.0,
+            recent_median_fpts=32.0,
+        ),
+        "steady player": PlayerStats(
+            "Steady Player",
+            "BOS",
+            14,
+            season_games_played=20,
+            season_fppg=39.0,
+            season_median_fpts=39.5,
+            recent_fppg=39.0,
+            recent_median_fpts=39.5,
+        ),
+    }
+    assessment = evaluate_trade(
+        give_queries=["Boom Player"],
+        get_queries=["Steady Player"],
+        stats_by_name=stats,
+        injuries_by_name={},
+    )
+    assert assessment.season_delta == -1.0
+    assert assessment.median_delta == 7.5
+    report = format_trade_report(assessment)
+    assert "Med" in report
+    assert "+7.50 Med(P50)" in report

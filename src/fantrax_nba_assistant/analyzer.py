@@ -105,6 +105,10 @@ def evaluate_roster(
         effective_games = 0 if is_out else upcoming_games
         projected_points = round(fppg * effective_games, 1)
 
+        median_fppg = None
+        if stats is not None:
+            median_fppg = stats.recent_median_fpts if stats.recent_median_fpts is not None else stats.season_median_fpts
+
         evaluations.append(
             PlayerEvaluation(
                 entry=entry,
@@ -113,6 +117,7 @@ def evaluate_roster(
                 projected_points=projected_points,
                 games_sample=games_sample,
                 injury=injury,
+                median_fppg=median_fppg,
             )
         )
     return evaluations
@@ -393,6 +398,24 @@ def _resolve_fppg(
     return 0.0, 0
 
 
+def _resolve_median_fppg(stats: PlayerStats | None, fppg_source: str) -> float | None:
+    """Select the matching 50th-percentile (median) FP/G metric for the configured fppg_source."""
+    if stats is None:
+        return None
+    source = fppg_source.strip().lower()
+    if source in {"season", "fantrax"}:
+        if stats.season_median_fpts is not None:
+            return round(stats.season_median_fpts, 2)
+        if stats.recent_median_fpts is not None:
+            return round(stats.recent_median_fpts, 2)
+        return None
+    if stats.recent_median_fpts is not None:
+        return round(stats.recent_median_fpts, 2)
+    if stats.season_median_fpts is not None:
+        return round(stats.season_median_fpts, 2)
+    return None
+
+
 def _resolve_injury(
     entry: RosterEntry,
     injuries_by_name: dict[str, InjuryReport],
@@ -495,6 +518,7 @@ def analyze_daily_roster(
         stats = stats_by_name.get(normalize_player_name(entry.name))
         injury = _resolve_injury(entry, injuries_by_name)
         fppg, sample = _resolve_fppg(entry, stats, scoring, analysis_config.fppg_source)
+        median_fppg = _resolve_median_fppg(stats, analysis_config.fppg_source)
 
         if entry.has_game is not None:
             plays_today = entry.has_game
@@ -516,6 +540,7 @@ def analyze_daily_roster(
                 projected_points=projected,
                 games_sample=sample,
                 injury=injury,
+                median_fppg=median_fppg,
             )
         )
 
@@ -732,6 +757,11 @@ def format_weekly_lineup_report(result: WeeklyLineupAuditResult) -> str:
         lines.append("All clear across every day! No injured starters, idle slots, or higher-FP/G bench swaps found.")
         return "\n".join(lines)
 
+    def _fmt_fppg(ev: PlayerEvaluation) -> str:
+        if ev.median_fppg is not None:
+            return f"{ev.fppg:.1f} FP/G, med {ev.median_fppg:.1f}"
+        return f"{ev.fppg:.1f} FP/G"
+
     clear_days: list[str] = []
     for day in result.days:
         if not day.has_alerts:
@@ -748,20 +778,20 @@ def format_weekly_lineup_report(result: WeeklyLineupAuditResult) -> str:
 
             if issue.issue_type == "OPEN_SLOT" and bench is not None:
                 opp = f", {bench.entry.opponent}" if bench.entry.opponent else ""
-                lines.append(f"- [OPEN SLOT] Start {bench.entry.name} ({bench.fppg:.1f} FP/G{opp}) " f"in empty [{issue.target_slot}] slot")
+                lines.append(f"- [OPEN SLOT] Start {bench.entry.name} ({_fmt_fppg(bench)}{opp}) in empty [{issue.target_slot}] slot")
             elif issue.issue_type == "INJURED_STARTER" and starter is not None:
                 status = starter.injury.status if starter.injury else "Injured"
                 if bench is not None:
                     opp = f", {bench.entry.opponent}" if bench.entry.opponent else ""
                     if starter.is_out:
                         lines.append(
-                            f"- [INJURED] Start {bench.entry.name} ({bench.fppg:.1f} FP/G{opp}) "
+                            f"- [INJURED] Start {bench.entry.name} ({_fmt_fppg(bench)}{opp}) "
                             f"over {starter.entry.name} [{starter.entry.slot_position}] ({status}){moves_note}"
                         )
                     else:
                         lines.append(
                             f"- [GTD/WATCH] {starter.entry.name} [{starter.entry.slot_position}] is {status}; "
-                            f"backup: {bench.entry.name} ({bench.fppg:.1f} FP/G{opp}){moves_note}"
+                            f"backup: {bench.entry.name} ({_fmt_fppg(bench)}{opp}){moves_note}"
                         )
                 else:
                     lines.append(
@@ -771,16 +801,16 @@ def format_weekly_lineup_report(result: WeeklyLineupAuditResult) -> str:
             elif issue.issue_type == "IDLE_STARTER" and starter is not None and bench is not None:
                 opp = f", {bench.entry.opponent}" if bench.entry.opponent else ""
                 lines.append(
-                    f"- [NO GAME] Start {bench.entry.name} ({bench.fppg:.1f} FP/G{opp}) "
+                    f"- [NO GAME] Start {bench.entry.name} ({_fmt_fppg(bench)}{opp}) "
                     f"over idle {starter.entry.name} [{starter.entry.slot_position}]{moves_note}"
                 )
             elif issue.issue_type == "LOWER_FPPG_STARTER" and starter is not None and bench is not None:
                 b_opp = f", {bench.entry.opponent}" if bench.entry.opponent else ""
                 s_opp = f", {starter.entry.opponent}" if starter.entry.opponent else ""
                 lines.append(
-                    f"- [FP/G +{issue.fppg_gain:.1f}] Start {bench.entry.name} ({bench.fppg:.1f} FP/G{b_opp}) "
+                    f"- [FP/G +{issue.fppg_gain:.1f}] Start {bench.entry.name} ({_fmt_fppg(bench)}{b_opp}) "
                     f"over {starter.entry.name} [{starter.entry.slot_position}] "
-                    f"({starter.fppg:.1f} FP/G{s_opp}){moves_note}"
+                    f"({_fmt_fppg(starter)}{s_opp}){moves_note}"
                 )
 
     if clear_days:
@@ -791,6 +821,6 @@ def format_weekly_lineup_report(result: WeeklyLineupAuditResult) -> str:
         lines.append("")
         lines.append("HEALTHY ON IR (consider activating):")
         for ev in result.healthy_on_ir:
-            lines.append(f"- {ev.entry.name} ({ev.entry.nba_team}, {ev.fppg:.1f} FP/G)")
+            lines.append(f"- {ev.entry.name} ({ev.entry.nba_team}, {_fmt_fppg(ev)})")
 
     return "\n".join(lines)
