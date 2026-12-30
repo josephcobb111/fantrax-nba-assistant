@@ -223,6 +223,23 @@ class FantraxClient:
         info = self.get_league_info(league_id)
         return parse_fxea_scoring_weights(info)
 
+    def get_standings(self, league_id: str) -> list[dict[str, Any]]:
+        """Fetch current league standings (W-L-T, rank, points for, games back) via fxea API."""
+        if self.uses_web_api:
+            raise FantraxAPIError("League standings require FANTRAX_API_KEY (official developer API).")
+        payload = self._get("getStandings", {"leagueId": league_id})
+        if not isinstance(payload, list):
+            return []
+        cleaned: list[dict[str, Any]] = []
+        for row in payload:
+            if not isinstance(row, dict):
+                continue
+            item = dict(row)
+            if "teamName" in item and isinstance(item["teamName"], str):
+                item["teamName"] = _fix_mojibake(item["teamName"])
+            cleaned.append(item)
+        return cleaned
+
     def list_teams(self, league_id: str) -> list[tuple[str, str]]:
         """Return a list of (team_id, team_name) tuples for all teams in the league."""
         if self.uses_web_api:
@@ -768,3 +785,64 @@ def _parse_fxea_period_dates(league_info: dict[str, Any]) -> dict[int, date]:
         except ValueError:
             continue
     return dates
+
+
+def parse_fxea_scoring_periods(league_info: dict[str, Any]) -> dict[int, tuple[date, date]]:
+    """Map Fantrax matchup scoringPeriod numbers to (start_date, end_date_exclusive) dates."""
+    periods: dict[int, tuple[date, date]] = {}
+    for item in league_info.get("scoringPeriods") or []:
+        if not isinstance(item, dict):
+            continue
+        num = _safe_int(item.get("number"))
+        start_str = str(item.get("startDate") or "")
+        end_str = str(item.get("endDate") or "")
+        if num is None or len(start_str) < 10 or len(end_str) < 10:
+            continue
+        try:
+            start_d = datetime.strptime(start_str[:10], "%Y-%m-%d").date()
+            end_d = datetime.strptime(end_str[:10], "%Y-%m-%d").date()
+            periods[num] = (start_d, end_d)
+        except ValueError:
+            continue
+    return periods
+
+
+def parse_fxea_matchups(
+    league_info: dict[str, Any],
+) -> tuple[dict[int, list[tuple[str, str]]], bool, int | None]:
+    """Parse regular-season H2H matchups, league-median flag, and lastRegularSeasonPeriod."""
+    playoffs = league_info.get("playoffs") or {}
+    last_reg = _safe_int(playoffs.get("lastRegularSeasonPeriod")) if isinstance(playoffs, dict) else None
+
+    matchups_by_period: dict[int, list[tuple[str, str]]] = {}
+    has_league_median = False
+
+    for block in league_info.get("matchups") or []:
+        if not isinstance(block, dict):
+            continue
+        period_num = _safe_int(block.get("period"))
+        if period_num is None:
+            continue
+        if last_reg is not None and period_num > last_reg:
+            continue
+
+        pairs: list[tuple[str, str]] = []
+        for entry in block.get("matchupList") or []:
+            if not isinstance(entry, dict):
+                continue
+            away = entry.get("away") or {}
+            home = entry.get("home") or {}
+            if not isinstance(away, dict) or not isinstance(home, dict):
+                continue
+            if away.get("TBD") or home.get("TBD"):
+                continue
+            away_id = str(away.get("id") or "").strip()
+            home_id = str(home.get("id") or "").strip()
+            if away_id and home_id:
+                pairs.append((away_id, home_id))
+            elif away_id and not home_id:
+                has_league_median = True
+        if pairs:
+            matchups_by_period[period_num] = pairs
+
+    return matchups_by_period, has_league_median, last_reg

@@ -6,8 +6,9 @@ import os
 import sys
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import numpy as np
 import pandas as pd
@@ -19,8 +20,10 @@ from fantrax_nba_assistant.normalize import normalize_player_name, normalize_tea
 ESPN_SCOREBOARD_URL = "https://site.api.espn.com/apis/site/v2/sports/basketball/nba/scoreboard"
 ESPN_TEAMS_URL = "https://site.api.espn.com/apis/site/v2/sports/basketball/nba/teams"
 ESPN_TEAM_ROSTER_URL = "https://site.api.espn.com/apis/site/v2/sports/basketball/nba/teams/{team_id}/roster"
+ESPN_TEAM_SCHEDULE_URL = "https://site.api.espn.com/apis/site/v2/sports/basketball/nba/teams/{team_id}/schedule"
 ESPN_ATHLETE_GAMELOG_URL = "https://site.web.api.espn.com/apis/common/v3/sports/basketball/nba/athletes/{athlete_id}/gamelog"
 ESPN_ATHLETE_STATS_URL = "https://site.web.api.espn.com/apis/common/v3/sports/basketball/nba/athletes/{athlete_id}/stats"
+_NBA_EASTERN_TZ = ZoneInfo("America/New_York")
 
 
 def _to_float(value: Any) -> float:
@@ -548,6 +551,53 @@ class NBAStatsClient:
             return [self._fetch_teams_for_day(day) for day in dates]
         with ThreadPoolExecutor(max_workers=min(8, len(dates))) as pool:
             return list(pool.map(self._fetch_teams_for_day, dates))
+
+    def _fetch_espn_team_schedule_dates(self, item: tuple[str, str]) -> tuple[str, set[date]]:
+        team_abbrev, team_id = item
+        resp = self.session.get(ESPN_TEAM_SCHEDULE_URL.format(team_id=team_id), timeout=self.timeout)
+        resp.raise_for_status()
+        dates: set[date] = set()
+        for ev in resp.json().get("events") or []:
+            raw_date = str(ev.get("date") or "").strip()
+            if not raw_date:
+                continue
+            try:
+                iso = raw_date.replace("Z", "+00:00")
+                dt_utc = datetime.fromisoformat(iso)
+                local_date = dt_utc.astimezone(_NBA_EASTERN_TZ).date() if dt_utc.tzinfo else dt_utc.date()
+                dates.add(local_date)
+            except ValueError:
+                if len(raw_date) >= 10:
+                    try:
+                        dates.add(date.fromisoformat(raw_date[:10]))
+                    except ValueError:
+                        continue
+        return team_abbrev, dates
+
+    def get_season_schedule_by_date(
+        self,
+        start_date: date | None = None,
+        end_date: date | None = None,
+    ) -> dict[date, set[str]]:
+        """Fetch full NBA regular-season schedule across all 30 teams via ESPN in ~1-2 seconds.
+
+        Returns a mapping of calendar date (US/Eastern) -> set of canonical NBA team abbreviations playing.
+        """
+        team_id_map = self._get_espn_team_id_map()
+        schedule_by_date: dict[date, set[str]] = {}
+        if not team_id_map:
+            return schedule_by_date
+
+        items = list(team_id_map.items())
+        with ThreadPoolExecutor(max_workers=min(10, len(items))) as pool:
+            for team_abbrev, game_dates in pool.map(self._fetch_espn_team_schedule_dates, items):
+                for g_date in game_dates:
+                    if start_date is not None and g_date < start_date:
+                        continue
+                    if end_date is not None and g_date > end_date:
+                        continue
+                    schedule_by_date.setdefault(g_date, set()).add(team_abbrev)
+        return schedule_by_date
 
     def get_daily_playing_teams(
         self,

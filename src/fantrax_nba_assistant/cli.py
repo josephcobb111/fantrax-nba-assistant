@@ -9,11 +9,12 @@ from pathlib import Path
 from fantrax_nba_assistant.analyzer import analyze_weekly_lineups, format_validation_report, format_weekly_lineup_report, validate_scoring
 from fantrax_nba_assistant.balance import analyze_roster_balance, format_balance_report
 from fantrax_nba_assistant.config import AppConfig, load_config
-from fantrax_nba_assistant.fantrax import FantraxAPIError, FantraxAuthError, FantraxClient
+from fantrax_nba_assistant.fantrax import FantraxAPIError, FantraxAuthError, FantraxClient, parse_fxea_matchups, parse_fxea_scoring_periods
 from fantrax_nba_assistant.injuries import InjuryClient
 from fantrax_nba_assistant.nba_stats import NBAStatsClient, build_volatility_summary, score_game_logs, summarize_player_game_logs
 from fantrax_nba_assistant.normalize import normalize_player_name, parse_positions
 from fantrax_nba_assistant.notifier import NotificationError, build_notifier
+from fantrax_nba_assistant.season_sim import MatchupPeriod, format_season_sim_report, parse_standings, simulate_remaining_season
 from fantrax_nba_assistant.state import AuthAlertState, InjuryStateStore, format_injury_alert
 from fantrax_nba_assistant.trade import evaluate_trade, format_trade_report
 
@@ -137,6 +138,41 @@ def build_parser() -> argparse.ArgumentParser:
         choices=["recent", "season", "fantrax"],
         default=None,
         help="Override FP/G metric used in simulation (default from config.yaml)",
+    )
+
+    # season-sim
+    p_sim = subparsers.add_parser(
+        "season-sim",
+        help="Simulate remaining regular-season matchups, playoff odds/standings, and roster-upgrade sensitivity",
+    )
+    p_sim.add_argument(
+        "--fppg-source",
+        choices=["blended", "recent", "season"],
+        default="blended",
+        help="Player projection basis: blended (50%% season + 50%% L14, default), recent, or season",
+    )
+    p_sim.add_argument(
+        "--playoff-spots",
+        type=int,
+        default=6,
+        help="Number of teams that make the playoffs (default: 6)",
+    )
+    p_sim.add_argument(
+        "--close-margin",
+        type=float,
+        default=50.0,
+        help="Margin threshold (+/- pts) to highlight close/swing matchups (default: 50.0)",
+    )
+    p_sim.add_argument(
+        "--drop",
+        default="",
+        help="Comma-separated players on your team to drop when an IR player returns",
+    )
+    p_sim.add_argument(
+        "--start-period",
+        type=int,
+        default=None,
+        help="Optional override for first remaining scoring period to simulate",
     )
 
     # run-all
@@ -574,6 +610,123 @@ def cmd_balance_check(
     return 0
 
 
+def cmd_season_sim(
+    cfg: AppConfig,
+    fantrax: FantraxClient,
+    nba_stats: NBAStatsClient,
+    injuries_client: InjuryClient,
+    *,
+    fppg_source: str = "blended",
+    playoff_spots: int = 6,
+    close_margin: float = 50.0,
+    drop: str = "",
+    start_period: int | None = None,
+) -> int:
+    """Simulate all remaining regular-season matchups, standings, and upgrade sensitivity."""
+    from datetime import date
+
+    league_id = _require_league_id(cfg)
+    if fantrax.uses_web_api:
+        raise FantraxAPIError("season-sim requires FANTRAX_API_KEY (official developer API) for matchups and standings.")
+
+    league_info = fantrax.get_league_info(league_id)
+    players_by_id = fantrax.get_nba_players()
+    all_rosters = fantrax.get_team_rosters(
+        league_id=league_id,
+        players_by_id=players_by_id,
+        league_info=league_info,
+    )
+    raw_standings = fantrax.get_standings(league_id)
+    standings = parse_standings(raw_standings)
+
+    my_team_id = cfg.team_id
+    if not my_team_id and cfg.team_name:
+        needle = cfg.team_name.strip().lower()
+        matches = [r.team_id for r in all_rosters.values() if needle in r.team_name.lower()]
+        if len(matches) == 1:
+            my_team_id = matches[0]
+    if my_team_id not in all_rosters:
+        raise FantraxAPIError(f"Could not locate team '{cfg.team_id or cfg.team_name}' in league '{league_id}'.")
+
+    active_limits: dict[str, int] = {}
+    max_roster_size: int | None = None
+    roster_info = league_info.get("rosterInfo") or {}
+    if roster_info.get("maxTotalPlayers") is not None:
+        max_roster_size = int(roster_info["maxTotalPlayers"])
+    for pos_name, rule in (roster_info.get("positionConstraints") or {}).items():
+        if isinstance(rule, dict) and rule.get("maxActive") is not None:
+            active_limits[str(pos_name).upper()] = int(rule["maxActive"])
+
+    scoring_periods = parse_fxea_scoring_periods(league_info)
+    matchups_by_period, has_league_median, _ = parse_fxea_matchups(league_info)
+
+    today = date.today()
+    decisions_per_period = 2 if has_league_median else 1
+    completed_periods = max((s.games_played for s in standings), default=0) // decisions_per_period
+
+    remaining_periods: list[MatchupPeriod] = []
+    for per_num in sorted(matchups_by_period.keys()):
+        if per_num not in scoring_periods:
+            continue
+        start_d, end_d = scoring_periods[per_num]
+        if start_period is not None:
+            if per_num < start_period:
+                continue
+        elif completed_periods > 0:
+            if per_num <= completed_periods:
+                continue
+        elif end_d <= today:
+            continue
+
+        remaining_periods.append(
+            MatchupPeriod(
+                period=per_num,
+                start_date=start_d,
+                end_date=end_d,
+                h2h_pairs=tuple(matchups_by_period[per_num]),
+            )
+        )
+
+    if not remaining_periods:
+        print("No remaining regular-season matchups found.")
+        return 0
+
+    min_date = min(p.start_date for p in remaining_periods)
+    max_date = max(p.game_dates[-1] for p in remaining_periods)
+
+    season = cfg.analysis.resolved_season()
+    all_rostered_players = [(e.name, e.nba_team) for r in all_rosters.values() for e in r.entries]
+    stats_by_name = nba_stats.get_recent_player_stats(
+        season=season,
+        last_n_games=cfg.analysis.lookback_games,
+        scoring=cfg.scoring,
+        roster_players=all_rostered_players,
+    )
+    injuries = injuries_client.get_nba_injuries()
+    schedule_by_date = nba_stats.get_season_schedule_by_date(start_date=min_date, end_date=max_date)
+
+    drop_list = [p.strip() for p in drop.split(",") if p.strip()]
+    result = simulate_remaining_season(
+        my_team_id=my_team_id,
+        rosters=all_rosters,
+        standings=standings,
+        periods=remaining_periods,
+        has_league_median=has_league_median,
+        stats_by_name=stats_by_name,
+        injuries_by_name=injuries,
+        schedule_by_date=schedule_by_date,
+        active_limits=active_limits or None,
+        max_roster_size=max_roster_size,
+        fppg_source=fppg_source,
+        playoff_spots=playoff_spots,
+        close_margin_threshold=close_margin,
+        drop_queries=drop_list,
+        today=today,
+    )
+    print(format_season_sim_report(result))
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     """CLI entry point for the `fantrax-nba` command."""
     parser = build_parser()
@@ -639,6 +792,19 @@ def main(argv: list[str] | None = None) -> int:
                 steady_state=args.steady_state,
                 drop=args.drop,
                 fppg_source=args.fppg_source,
+            )
+
+        if args.command == "season-sim":
+            return cmd_season_sim(
+                cfg,
+                fantrax,
+                nba_stats,
+                injuries_client,
+                fppg_source=args.fppg_source,
+                playoff_spots=args.playoff_spots,
+                close_margin=args.close_margin,
+                drop=args.drop,
+                start_period=args.start_period,
             )
 
         if args.command == "lineup-check":

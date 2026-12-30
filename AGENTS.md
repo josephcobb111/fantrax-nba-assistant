@@ -51,7 +51,7 @@ This file provides repository instructions and architectural context for coding 
 
 ## Repository Structure
 - `src/fantrax_nba_assistant/`: Core package code
-  - `cli.py`: `fantrax-nba` CLI entry point (`doctor`, `lineup-check`, `injury-check`, `run-all`, `validate-scoring`, `volatility`, `trade-check`, `balance-check`, `test-notify`).
+  - `cli.py`: `fantrax-nba` CLI entry point (`doctor`, `lineup-check`, `injury-check`, `run-all`, `validate-scoring`, `volatility`, `trade-check`, `balance-check`, `season-sim`, `test-notify`).
   - `config.py`: Loads `.env` and `config.yaml` (falling back to `config.example.yaml`). Holds scoring weights (`PTS`, `REB`, `OREB`, `AST`, `STL`, `BLK`, `TOV`, `FG3M`, `FGM`, `FGA`, `FTM`, `FTA`, `2DO`, `3D`, `4D`, `TF`, `FF`, `EJ`), `SCORING_KEY_ALIASES` (`ST->STL`, `TO->TOV`, `3PTM->FG3M`), analysis defaults, and notification settings.
   - `models.py`: Dataclasses for rosters (`RosterEntry`, `TeamRoster`), stats (`PlayerStats`), injuries (`InjuryReport`), lineup audits (`DailySwapIssue`, `DailyLineupAudit`, `WeeklyLineupAuditResult`), scoring validation (`ScoringValidationRow`), and injury changes (`InjuryChange`).
   - `fantrax.py`: Dual-mode read-only Fantrax client (Official Developer API `fxea/general` + internal Web API `fxpa/req` cookie fallback).
@@ -61,6 +61,7 @@ This file provides repository instructions and architectural context for coding 
   - `analyzer.py`: Day-by-day lineup audit (`analyze_daily_roster`, `analyze_weekly_lineups`) using augmenting-path bipartite slot matching (`find_valid_slot_assignment`), plus `validate_scoring`.
   - `trade.py`: Trade assessor (`evaluate_trade`, `suggest_counters`, `find_best_waiver_pickups`, `find_drop_candidates`, `resolve_player_name`, `format_trade_report`).
   - `balance.py`: Multi-week optimal daily lineup simulator (`analyze_roster_balance`, `format_balance_report`) with return-date-aware IR activation, roster-cap drop enforcement, leave-one-out marginal FP/week, and counterfactual positional rebalance math.
+  - `season_sim.py`: Rest-of-season matchup simulator (`simulate_remaining_season`, `format_season_sim_report`) modeling all league teams with ESPN injury return dates, H2H + League Median projections, win probabilities, playoff cutline tracking, and `+10..+100 FP/wk` upgrade sensitivity.
   - `state.py`: Persistent JSON state stores (`InjuryStateStore` for delta-only injury alerts; `AuthAlertState` for deduplicated auth-expiry alerts).
   - `notifier.py`: `IMessageNotifier` (macOS `osascript` with `argv` passing), `EmailNotifier` (stdlib `smtplib` STARTTLS/SSL with Gmail defaults), `TwilioSMSNotifier` (REST API via `requests`), and `ConsoleNotifier` (`--dry-run`).
   - `_version.py`, `_git_version.py`, `versioneer.py`: Package versioning (`cookiecutter-pypackage` convention).
