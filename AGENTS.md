@@ -51,7 +51,7 @@ This file provides repository instructions and architectural context for coding 
 
 ## Repository Structure
 - `src/fantrax_nba_assistant/`: Core package code
-  - `cli.py`: `fantrax-nba` CLI entry point (`doctor`, `lineup-check`, `injury-check`, `run-all`, `validate-scoring`, `volatility`, `trade-check`, `balance-check`, `season-sim`, `stream-finder`, `test-notify`).
+  - `cli.py`: `fantrax-nba` CLI entry point (`doctor`, `lineup-check`, `injury-check`, `run-all`, `validate-scoring`, `volatility`, `trade-check`, `balance-check`, `season-sim`, `stream-finder`, `waiver-hunter`, `test-notify`).
   - `config.py`: Loads `.env` and `config.yaml` (falling back to `config.example.yaml`). Holds scoring weights (`PTS`, `REB`, `OREB`, `AST`, `STL`, `BLK`, `TOV`, `FG3M`, `FGM`, `FGA`, `FTM`, `FTA`, `2DO`, `3D`, `4D`, `TF`, `FF`, `EJ`), `SCORING_KEY_ALIASES` (`ST->STL`, `TO->TOV`, `3PTM->FG3M`), analysis defaults, and notification settings.
   - `models.py`: Dataclasses for rosters (`RosterEntry`, `TeamRoster`), stats (`PlayerStats`), injuries (`InjuryReport`), lineup audits (`DailySwapIssue`, `DailyLineupAudit`, `WeeklyLineupAuditResult`), scoring validation (`ScoringValidationRow`), and injury changes (`InjuryChange`).
   - `fantrax.py`: Dual-mode read-only Fantrax client (Official Developer API `fxea/general` + internal Web API `fxpa/req` cookie fallback).
@@ -62,7 +62,8 @@ This file provides repository instructions and architectural context for coding 
   - `trade.py`: Trade assessor (`evaluate_trade`, `suggest_counters`, `find_best_waiver_pickups`, `find_drop_candidates`, `resolve_player_name`, `format_trade_report`).
   - `balance.py`: Multi-week optimal daily lineup simulator (`analyze_roster_balance`, `format_balance_report`) with return-date-aware IR activation, roster-cap drop enforcement, leave-one-out marginal FP/week, and counterfactual positional rebalance math.
   - `season_sim.py`: Rest-of-season matchup simulator (`simulate_remaining_season`, `format_season_sim_report`) modeling all league teams with ESPN injury return dates, H2H + League Median projections, win probabilities, playoff cutline & biggest movers, league streaming profiles (from `fxpa` `getTransactionDetailsHistory`, with optional `--model-streaming`), and `+10..+100 FP/wk` upgrade sensitivity.
-  - `streaming.py`: Waiver-wire streaming optimizer (`find_streaming_targets`, `format_stream_finder_report`) mapping exact open active slot-days (`4G/4F/2C`), net usable FPTS added per free agent, and an exact dynamic-programming multi-add 1-slot streaming chain.
+  - `streaming.py`: Waiver-wire streaming optimizer (`find_streaming_targets`, `format_stream_finder_report`) mapping exact open active slot-days (`4G/4F/2C`), dynamic waiver-cutline keeper protection, net usable FPTS added per free agent, and an exact dynamic-programming multi-slot / multi-add streaming chain.
+  - `waiver_hunter.py`: Long-term waiver-wire talent hunter (`hunt_waiver_targets`, `format_waiver_hunter_report`) detecting minutes/role surges (`L5` vs. season), hot ramps, elite `FPTS/min`, teammate-injury usage bumps, positional fits, and injured stashes returning soon—with optimal drop recommendations and 28-day simulated `+FP/wk` gain.
   - `state.py`: Persistent JSON state stores (`InjuryStateStore` for delta-only injury alerts; `AuthAlertState` for deduplicated auth-expiry alerts).
   - `notifier.py`: `IMessageNotifier` (macOS `osascript` with `argv` passing), `EmailNotifier` (stdlib `smtplib` STARTTLS/SSL with Gmail defaults), `TwilioSMSNotifier` (REST API via `requests`), and `ConsoleNotifier` (`--dry-run`).
   - `_version.py`, `_git_version.py`, `versioneer.py`: Package versioning (`cookiecutter-pypackage` convention).

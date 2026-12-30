@@ -18,6 +18,7 @@ from fantrax_nba_assistant.season_sim import MatchupPeriod, format_season_sim_re
 from fantrax_nba_assistant.state import AuthAlertState, InjuryStateStore, format_injury_alert
 from fantrax_nba_assistant.streaming import find_streaming_targets, format_stream_finder_report
 from fantrax_nba_assistant.trade import evaluate_trade, format_trade_report
+from fantrax_nba_assistant.waiver_hunter import format_waiver_hunter_report, hunt_waiver_targets
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -242,6 +243,40 @@ def build_parser() -> argparse.ArgumentParser:
         "--include-dtd",
         action="store_true",
         help="Include Day-To-Day / Questionable free agents in candidate pool",
+    )
+
+    # waiver-hunter
+    p_hunt = subparsers.add_parser(
+        "waiver-hunter",
+        help="Hunt the waiver wire for role surges, breakouts, teammate-injury beneficiaries, value upgrades, and injury stashes",
+    )
+    p_hunt.add_argument(
+        "--days",
+        type=int,
+        default=None,
+        help="Upcoming NBA schedule days to simulate net weekly gain (default: 28 from config.yaml)",
+    )
+    p_hunt.add_argument(
+        "--drop",
+        default="",
+        help="Optional specific player on your roster to test dropping (default: auto-picks optimal drop)",
+    )
+    p_hunt.add_argument(
+        "--pos",
+        default="",
+        help="Filter waiver targets to a specific position (e.g. G, F, C)",
+    )
+    p_hunt.add_argument(
+        "--category",
+        choices=["all", "breakout", "role", "injury", "value"],
+        default="all",
+        help="Focus hunt on a specific signal category (default: all)",
+    )
+    p_hunt.add_argument(
+        "--top",
+        type=int,
+        default=15,
+        help="Number of top waiver targets to display (default: 15)",
     )
 
     # run-all
@@ -923,6 +958,87 @@ def cmd_stream_finder(
     return 0
 
 
+def cmd_waiver_hunter(
+    cfg: AppConfig,
+    fantrax: FantraxClient,
+    nba_stats: NBAStatsClient,
+    injuries_client: InjuryClient,
+    *,
+    days: int | None = None,
+    drop: str = "",
+    pos: str = "",
+    category: str = "all",
+    top: int = 15,
+) -> int:
+    """Hunt waivers for breakouts, minutes surges, teammate-injury usage bumps, and injury stashes."""
+    from datetime import date, timedelta
+
+    league_id = _require_league_id(cfg)
+    sim_days = days if days is not None else cfg.analysis.balance_window_days
+
+    league_info = fantrax.get_league_info(league_id) if not fantrax.uses_web_api else None
+    players_by_id = fantrax.get_nba_players() if not fantrax.uses_web_api else None
+
+    active_limits: dict[str, int] = {}
+    player_positions_by_name: dict[str, tuple[str, ...]] = {}
+    if isinstance(league_info, dict):
+        roster_info = league_info.get("rosterInfo") or {}
+        for pos_name, rule in (roster_info.get("positionConstraints") or {}).items():
+            if isinstance(rule, dict) and rule.get("maxActive") is not None:
+                active_limits[str(pos_name).upper()] = int(rule["maxActive"])
+        if players_by_id:
+            p_info = league_info.get("playerInfo") or {}
+            for pid, p_meta in players_by_id.items():
+                key = normalize_player_name(p_meta.name)
+                league_p = p_info.get(pid) if isinstance(p_info, dict) else None
+                if isinstance(league_p, dict) and league_p.get("eligiblePos"):
+                    player_positions_by_name[key] = parse_positions(league_p.get("eligiblePos"))
+                elif p_meta.positions:
+                    player_positions_by_name[key] = p_meta.positions
+
+    all_rosters = fantrax.get_team_rosters(
+        league_id=league_id,
+        players_by_id=players_by_id,
+        league_info=league_info,
+    )
+    my_team_id = cfg.team_id
+    if not my_team_id and cfg.team_name:
+        needle = cfg.team_name.strip().lower()
+        matches = [r.team_id for r in all_rosters.values() if needle in r.team_name.lower()]
+        if len(matches) == 1:
+            my_team_id = matches[0]
+    if my_team_id not in all_rosters:
+        raise FantraxAPIError(f"Could not locate team '{cfg.team_id or cfg.team_name}' in league '{league_id}'.")
+
+    season = cfg.analysis.resolved_season()
+    logs = nba_stats.get_season_game_logs(season=season)
+    scored_logs = score_game_logs(logs, cfg.scoring)
+    injuries = injuries_client.get_nba_injuries()
+
+    today = date.today()
+    end_d = today + timedelta(days=sim_days - 1)
+    sched_map = nba_stats.get_season_schedule_by_date(start_date=today, end_date=end_d)
+    daily_teams = [sched_map.get(today + timedelta(days=offset), set()) for offset in range(sim_days)]
+
+    result = hunt_waiver_targets(
+        my_roster=all_rosters[my_team_id],
+        all_rosters=all_rosters,
+        scored_logs=scored_logs,
+        injuries_by_name=injuries,
+        daily_playing_teams=daily_teams,
+        active_limits=active_limits or None,
+        target_roster=cfg.analysis.target_roster,
+        player_positions_by_name=player_positions_by_name,
+        drop_query=drop,
+        position_filter=pos,
+        category=category,
+        top=top,
+        start_date=today,
+    )
+    print(format_waiver_hunter_report(result))
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     """CLI entry point for the `fantrax-nba` command."""
     parser = build_parser()
@@ -1020,6 +1136,19 @@ def main(argv: list[str] | None = None) -> int:
                 top=args.top,
                 fppg_source=args.fppg_source,
                 include_dtd=args.include_dtd,
+            )
+
+        if args.command == "waiver-hunter":
+            return cmd_waiver_hunter(
+                cfg,
+                fantrax,
+                nba_stats,
+                injuries_client,
+                days=args.days,
+                drop=args.drop,
+                pos=args.pos,
+                category=args.category,
+                top=args.top,
             )
 
         if args.command == "lineup-check":
