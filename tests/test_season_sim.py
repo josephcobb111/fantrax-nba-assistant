@@ -167,4 +167,54 @@ def test_season_sim_accounts_for_injury_return_dates_median_and_sensitivity():
     assert "Rest-of-Season Matchup Simulation: My Squad" in report
     assert "ROSTER DECISION SENSITIVITY" in report
     assert "PROJECTED FINAL REGULAR-SEASON STANDINGS" in report
+    assert "BIGGEST MOVERS (CURRENT -> PROJECTED RANK):" in report
     assert "Returning IR Star" in report
+
+
+def test_season_sim_tracks_biggest_movers_and_playoff_flips():
+    # Team B starts #2 (OUT of 1-spot playoff) at 5-5, Team A starts #1 (IN) at 6-4.
+    # Over 2 remaining H2H periods Team B sweeps Team A -> B jumps #2 -> #1 (+1, climbs into Playoffs),
+    # A falls #1 -> #2 (-1, drops out of Playoffs).
+    rosters = {
+        "a": TeamRoster("a", "Fading Leader", 11, entries=[RosterEntry("p1", "Mid Player", "T1", "G", ("G",), RosterStatus.ACTIVE)]),
+        "b": TeamRoster("b", "Surging Underdog", 11, entries=[RosterEntry("p2", "Mega Star", "T1", "G", ("G",), RosterStatus.ACTIVE)]),
+    }
+    stats = {
+        "mid player": PlayerStats("Mid Player", "T1", 14, season_fppg=20.0, recent_fppg=20.0, std_fpts=5.0),
+        "mega star": PlayerStats("Mega Star", "T1", 14, season_fppg=60.0, recent_fppg=60.0, std_fpts=8.0),
+    }
+    periods = [
+        MatchupPeriod(11, date(2027, 1, 4), date(2027, 1, 5), (("a", "b"),)),
+        MatchupPeriod(12, date(2027, 1, 11), date(2027, 1, 12), (("a", "b"),)),
+    ]
+    schedule = {date(2027, 1, 4): {"T1"}, date(2027, 1, 11): {"T1"}}
+    standings = [
+        TeamStanding("a", "Fading Leader", wins=6, losses=4, total_points_for=1000.0, rank=1),
+        TeamStanding("b", "Surging Underdog", wins=5, losses=5, total_points_for=950.0, rank=2),
+    ]
+
+    res = simulate_remaining_season(
+        my_team_id="b",
+        rosters=rosters,
+        standings=standings,
+        periods=periods,
+        has_league_median=False,
+        stats_by_name=stats,
+        injuries_by_name={},
+        schedule_by_date=schedule,
+        active_limits={"G": 1},
+        playoff_spots=1,
+        today=date(2027, 1, 4),
+    )
+
+    by_id = {s.team_id: s for s in res.standings}
+    assert by_id["b"].current_rank == 2
+    assert by_id["b"].projected_rank == 1
+    assert by_id["b"].rank_change == 1
+    assert by_id["a"].current_rank == 1
+    assert by_id["a"].projected_rank == 2
+    assert by_id["a"].rank_change == -1
+
+    report = format_season_sim_report(res)
+    assert "UP   Surging Underdog: #2 -> #1 (+1 | 5-5 -> 7-5) [climbs into Playoffs!]" in report
+    assert "DOWN Fading Leader: #1 -> #2 (-1 | 6-4 -> 6-6) [drops out of Playoffs!]" in report

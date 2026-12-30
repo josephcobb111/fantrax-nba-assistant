@@ -135,6 +135,8 @@ class ProjectedStanding:
     projected_points_for: float
     projected_rank: int
     makes_playoffs: bool
+    current_rank: int = 0
+    rank_change: int = 0
 
 
 @dataclass(frozen=True)
@@ -670,6 +672,15 @@ def simulate_remaining_season(
                     )
                 )
 
+    # Compute dense current rankings (1..N) across active teams
+    def _cur_sort_key(tid: str) -> tuple[int, int, int, float]:
+        cur_s = standing_by_id.get(tid)
+        if cur_s is None:
+            return (999, 0, 0, 0.0)
+        return (cur_s.rank if cur_s.rank > 0 else 999, -cur_s.wins, -cur_s.ties, -cur_s.total_points_for)
+
+    current_rank_by_id = {tid: idx for idx, tid in enumerate(sorted(active_team_ids, key=_cur_sort_key), start=1)}
+
     # Assemble projected final standings sorted by (projected_wins, projected_points_for)
     raw_proj_standings: list[ProjectedStanding] = []
     for tid in active_team_ids:
@@ -704,12 +715,20 @@ def simulate_remaining_season(
                 projected_points_for=proj_pf,
                 projected_rank=0,
                 makes_playoffs=False,
+                current_rank=current_rank_by_id[tid],
+                rank_change=0,
             )
         )
 
     raw_proj_standings.sort(key=lambda s: (s.projected_wins, s.projected_ties, s.projected_points_for), reverse=True)
     final_standings = [
-        replace(s, projected_rank=idx, makes_playoffs=(idx <= playoff_spots)) for idx, s in enumerate(raw_proj_standings, start=1)
+        replace(
+            s,
+            projected_rank=idx,
+            makes_playoffs=(idx <= playoff_spots),
+            rank_change=s.current_rank - idx,
+        )
+        for idx, s in enumerate(raw_proj_standings, start=1)
     ]
 
     my_standing = next(s for s in final_standings if s.is_my_team)
@@ -878,21 +897,45 @@ def format_season_sim_report(result: SeasonSimulationResult) -> str:
     # Projected Final Standings
     lines.append("")
     lines.append(f"PROJECTED FINAL REGULAR-SEASON STANDINGS (TOP {result.playoff_spots} MAKE PLAYOFFS):")
-    s_hdr = f"{'Rk':<3} {'Team':<24} {'Now':<8} {'Rem':<8} {'Final':<8} {'E[W]':>5} {'Proj PF':>9}  Playoffs"
+    s_hdr = f"{'Rk':<3} {'Chg':>4}  {'Team':<24} {'Now':<8} {'Rem':<8} {'Final':<8} {'E[W]':>5} {'Proj PF':>9}  Playoffs"
     lines.append(s_hdr)
     lines.append("-" * len(s_hdr))
     for st in result.standings:
         marker = "*" if st.is_my_team else " "
+        chg_s = f"{st.rank_change:+d}" if st.rank_change != 0 else "--"
         now_s = f"{st.current_wins}-{st.current_losses}" + (f"-{st.current_ties}" if st.current_ties else "")
         rem_s = f"{st.proj_add_wins}-{st.proj_add_losses}" + (f"-{st.proj_add_ties}" if st.proj_add_ties else "")
         fin_s = f"{st.projected_wins}-{st.projected_losses}" + (f"-{st.projected_ties}" if st.projected_ties else "")
         po_s = "IN" if st.makes_playoffs else "OUT"
         lines.append(
-            f"{st.projected_rank:<2}{marker} {st.team_name[:24]:<24} {now_s:<8} {rem_s:<8} {fin_s:<8} "
+            f"{st.projected_rank:<2}{marker} {chg_s:>4}  {st.team_name[:24]:<24} {now_s:<8} {rem_s:<8} {fin_s:<8} "
             f"{st.expected_wins:>5.1f} {st.projected_points_for:>9.1f}  {po_s}"
         )
         if st.projected_rank == result.playoff_spots and st.projected_rank < len(result.standings):
             lines.append("-" * len(s_hdr) + "  <-- Playoff Cutline")
+
+    # Biggest movers up and down from current standings
+    risers = sorted([s for s in result.standings if s.rank_change > 0], key=lambda s: (-s.rank_change, s.projected_rank))
+    fallers = sorted([s for s in result.standings if s.rank_change < 0], key=lambda s: (s.rank_change, -s.projected_rank))
+    lines.append("")
+    lines.append("BIGGEST MOVERS (CURRENT -> PROJECTED RANK):")
+    if not risers and not fallers:
+        lines.append("  - No rank changes projected from current standings.")
+    else:
+        for st in risers[:3]:
+            now_s = f"{st.current_wins}-{st.current_losses}"
+            fin_s = f"{st.projected_wins}-{st.projected_losses}"
+            po_flip = " [climbs into Playoffs!]" if (st.current_rank > result.playoff_spots and st.makes_playoffs) else ""
+            lines.append(
+                f"  UP   {st.team_name}: #{st.current_rank} -> #{st.projected_rank} ({st.rank_change:+d} | {now_s} -> {fin_s}){po_flip}"
+            )
+        for st in fallers[:3]:
+            now_s = f"{st.current_wins}-{st.current_losses}"
+            fin_s = f"{st.projected_wins}-{st.projected_losses}"
+            po_flip = " [drops out of Playoffs!]" if (st.current_rank <= result.playoff_spots and not st.makes_playoffs) else ""
+            lines.append(
+                f"  DOWN {st.team_name}: #{st.current_rank} -> #{st.projected_rank} ({st.rank_change:+d} | {now_s} -> {fin_s}){po_flip}"
+            )
 
     if result.my_injury_notes:
         lines.append("")
