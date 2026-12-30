@@ -26,4 +26,5 @@ Submodules
    fantrax_nba_assistant.state
    fantrax_nba_assistant.streaming
    fantrax_nba_assistant.trade
+   fantrax_nba_assistant.trade_finder
    fantrax_nba_assistant.waiver_hunter

@@ -18,6 +18,7 @@ from fantrax_nba_assistant.season_sim import MatchupPeriod, format_season_sim_re
 from fantrax_nba_assistant.state import AuthAlertState, InjuryStateStore, format_injury_alert
 from fantrax_nba_assistant.streaming import find_streaming_targets, format_stream_finder_report
 from fantrax_nba_assistant.trade import evaluate_trade, format_trade_report
+from fantrax_nba_assistant.trade_finder import find_trade_proposals, format_trade_finder_report
 from fantrax_nba_assistant.waiver_hunter import format_waiver_hunter_report, hunt_waiver_targets
 
 
@@ -277,6 +278,59 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=15,
         help="Number of top waiver targets to display (default: 15)",
+    )
+
+    # trade-finder
+    p_tf = subparsers.add_parser(
+        "trade-finder",
+        help="Discover realistic win-win 2-for-1, 1-for-1, and 2-for-2 trade proposals that boost weekly scoring",
+    )
+    p_tf.add_argument(
+        "--type",
+        dest="trade_type",
+        choices=["all", "2-for-1", "1-for-1", "2-for-2"],
+        default="all",
+        help="Trade structure to search (default: all)",
+    )
+    p_tf.add_argument(
+        "--team",
+        default="",
+        help="Optional opponent team name substring to focus trade search on one manager",
+    )
+    p_tf.add_argument(
+        "--keep",
+        default="",
+        help="Comma-separated untouchable players on your roster to exclude from proposals (e.g. 'Edwards,Towns')",
+    )
+    p_tf.add_argument(
+        "--fppg-source",
+        choices=["blended", "recent", "season"],
+        default="blended",
+        help="Projection basis: blended (50%% season + 50%% L14, default), recent, or season",
+    )
+    p_tf.add_argument(
+        "--days",
+        type=int,
+        default=None,
+        help="Upcoming NBA schedule days to simulate weekly scoring impact (default: 28 from config.yaml)",
+    )
+    p_tf.add_argument(
+        "--min-my-gain",
+        type=float,
+        default=5.0,
+        help="Minimum projected weekly FPTS gain for your team (default: 5.0)",
+    )
+    p_tf.add_argument(
+        "--min-opp-gain",
+        type=float,
+        default=-5.0,
+        help="Minimum projected weekly FPTS impact for opponent to keep offers realistic (default: -5.0)",
+    )
+    p_tf.add_argument(
+        "--top",
+        type=int,
+        default=12,
+        help="Maximum number of proposals to display (default: 12)",
     )
 
     # run-all
@@ -1048,6 +1102,96 @@ def cmd_waiver_hunter(
     return 0
 
 
+def cmd_trade_finder(
+    cfg: AppConfig,
+    fantrax: FantraxClient,
+    nba_stats: NBAStatsClient,
+    injuries_client: InjuryClient,
+    *,
+    trade_type: str = "all",
+    team: str = "",
+    keep: str = "",
+    fppg_source: str = "blended",
+    days: int | None = None,
+    min_my_gain: float = 5.0,
+    min_opp_gain: float = -5.0,
+    top: int = 12,
+) -> int:
+    """Discover realistic win-win 2-for-1, 1-for-1, and 2-for-2 trade proposals across the league."""
+    from datetime import date, timedelta
+
+    league_id = _require_league_id(cfg)
+    sim_days = days if days is not None else cfg.analysis.balance_window_days
+
+    league_info = fantrax.get_league_info(league_id) if not fantrax.uses_web_api else None
+    players_by_id = fantrax.get_nba_players() if not fantrax.uses_web_api else None
+
+    active_limits: dict[str, int] = {}
+    player_positions_by_name: dict[str, tuple[str, ...]] = {}
+    if isinstance(league_info, dict):
+        roster_info = league_info.get("rosterInfo") or {}
+        for pos_name, rule in (roster_info.get("positionConstraints") or {}).items():
+            if isinstance(rule, dict) and rule.get("maxActive") is not None:
+                active_limits[str(pos_name).upper()] = int(rule["maxActive"])
+        if players_by_id:
+            p_info = league_info.get("playerInfo") or {}
+            for pid, p_meta in players_by_id.items():
+                key = normalize_player_name(p_meta.name)
+                league_p = p_info.get(pid) if isinstance(p_info, dict) else None
+                if isinstance(league_p, dict) and league_p.get("eligiblePos"):
+                    player_positions_by_name[key] = parse_positions(league_p.get("eligiblePos"))
+                elif p_meta.positions:
+                    player_positions_by_name[key] = p_meta.positions
+
+    all_rosters = fantrax.get_team_rosters(
+        league_id=league_id,
+        players_by_id=players_by_id,
+        league_info=league_info,
+    )
+    my_team_id = cfg.team_id
+    if not my_team_id and cfg.team_name:
+        needle = cfg.team_name.strip().lower()
+        matches = [r.team_id for r in all_rosters.values() if needle in r.team_name.lower()]
+        if len(matches) == 1:
+            my_team_id = matches[0]
+    if my_team_id not in all_rosters:
+        raise FantraxAPIError(f"Could not locate team '{cfg.team_id or cfg.team_name}' in league '{league_id}'.")
+
+    season = cfg.analysis.resolved_season()
+    stats_by_name = nba_stats.get_recent_player_stats(
+        season=season,
+        last_n_games=cfg.analysis.lookback_games,
+        scoring=cfg.scoring,
+    )
+    injuries = injuries_client.get_nba_injuries()
+
+    today = date.today()
+    end_d = today + timedelta(days=sim_days - 1)
+    sched_map = nba_stats.get_season_schedule_by_date(start_date=today, end_date=end_d)
+    daily_teams = [sched_map.get(today + timedelta(days=offset), set()) for offset in range(sim_days)]
+
+    keep_list = [p.strip() for p in keep.split(",") if p.strip()]
+    result = find_trade_proposals(
+        my_team_id=my_team_id,
+        all_rosters=all_rosters,
+        stats_by_name=stats_by_name,
+        injuries_by_name=injuries,
+        daily_playing_teams=daily_teams,
+        active_limits=active_limits or None,
+        player_positions_by_name=player_positions_by_name,
+        trade_type=trade_type,
+        target_team_query=team,
+        keep_queries=keep_list,
+        fppg_source=fppg_source,
+        min_my_gain_fp_week=min_my_gain,
+        min_opp_gain_fp_week=min_opp_gain,
+        top=top,
+        start_date=today,
+    )
+    print(format_trade_finder_report(result))
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     """CLI entry point for the `fantrax-nba` command."""
     parser = build_parser()
@@ -1157,6 +1301,22 @@ def main(argv: list[str] | None = None) -> int:
                 drop=args.drop,
                 pos=args.pos,
                 category=args.category,
+                top=args.top,
+            )
+
+        if args.command == "trade-finder":
+            return cmd_trade_finder(
+                cfg,
+                fantrax,
+                nba_stats,
+                injuries_client,
+                trade_type=args.trade_type,
+                team=args.team,
+                keep=args.keep,
+                fppg_source=args.fppg_source,
+                days=args.days,
+                min_my_gain=args.min_my_gain,
+                min_opp_gain=args.min_opp_gain,
                 top=args.top,
             )
 

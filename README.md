@@ -13,7 +13,8 @@ A Python CLI and analytics assistant for **Fantrax Fantasy Basketball (NBA) Poin
 6. **Simulates multi-week positional roster balance** (`balance-check`) using a return-date-aware optimal daily lineup solver to quantify bench overflow (FP/week left on the table), leave-one-out marginal player value, IR activation/drop timelines, and counterfactual position-rebalance gains (including the breakeven FP/G "positional tax" and best available waiver swap).
 7. **Simulates remaining regular-season matchups & playoff race** (`season-sim`) across all teams with ESPN injury return dates, optimal daily lineups, H2H + League Median projections, win probabilities, projected final standings & biggest movers, league streaming activity profiles (with optional `--model-streaming` lift), and roster-upgrade sensitivity (`+10` to `+100 FP/wk`).
 8. **Optimizes weekly waiver-wire streaming** (`stream-finder`) by mapping your exact open active slot-days (`4G / 4F / 2C`), enforcing a dynamic waiver-wire drop guard to protect keepers, ranking healthy free agents by **net usable points added**, and computing an exact dynamic-programming multi-slot / multi-add streaming chain (`--slots`, `--adds`).
-9. **Hunts long-term waiver-wire adds** (`waiver-hunter`) across 6 breakout signals—minutes/role surges (`L5` vs. season), hot ramps (verified by median), elite per-minute producers, teammate-injury usage bumps, positional needs, and injured players returning soon—paired with exact drop suggestions and 28-day schedule-adjusted weekly gain (`+FP/wk`).
+9. **Hunts long-term waiver-wire adds** (`waiver-hunter`) across 8 signals—minutes/role surges (`L5` vs. season), hot ramps (verified by median), elite per-minute producers, teammate-injury usage bumps, Fantrax `%Ros` trending adds & widely-rostered steals, positional needs, and injured players returning soon—paired with exact drop suggestions and 28-day schedule-adjusted weekly gain (`+FP/wk`).
+10. **Generates realistic win-win trade proposals** (`trade-finder`) by scanning all opponents for `2-for-1` consolidations (accounting for your waiver fill and the opponent's drop), `1-for-1` positional rebalances, and `2-for-2` deals where **both** teams gain (or stay fair) under exact 28-day optimal daily lineup simulation (`4G / 4F / 2C`).
 
 > **Note:** Fantrax's API is read-only, so this assistant advises and alerts you while you make the final roster moves in the Fantrax app/site.
 
@@ -102,6 +103,11 @@ fantrax-nba stream-finder [--drop "Vucevic,Fears"] [--max-drop-fppg 28] [--pos F
 # Long-Term Waiver Wire Talent Hunter
 fantrax-nba waiver-hunter                           # Hunt role surges, ramps, usage bumps, value adds & injury stashes
 fantrax-nba waiver-hunter [--category all|breakout|role|injury|value|trending] [--pos F] [--drop "Vucevic"] [--days 28]
+
+# Win-Win Trade Proposal Finder
+fantrax-nba trade-finder                            # Scan all opponents for 2-for-1, 1-for-1 & 2-for-2 weekly-gain trades
+fantrax-nba trade-finder --type 2-for-1 --keep "Edwards,Towns,Haliburton"  # Consolidation offers protecting core stars
+fantrax-nba trade-finder [--team "Buddies"] [--min-my-gain 10] [--min-opp-gain 0] [--fppg-source blended|recent|season]
 ```
 
 ---
