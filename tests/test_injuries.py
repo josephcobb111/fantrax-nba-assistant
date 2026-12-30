@@ -159,3 +159,57 @@ def test_injury_prefers_long_comment_and_does_not_truncate():
     )
     assert long_blurb in alert
     assert "..." not in alert
+
+
+def test_injury_dedupes_post_game_out_to_dtd_revert_with_identical_comment(tmp_path: Path):
+    """ESPN often reverts Out -> Day-To-Day overnight with the exact same blurb; suppress duplicate alerts."""
+    state_file = tmp_path / "injury_state.json"
+    store = InjuryStateStore(state_file)
+    roster = TeamRoster(
+        team_id="t1",
+        team_name="Hoops Squad",
+        period=11,
+        entries=[RosterEntry("p1", "Tari Eason", "HOU", "F", ("F",), RosterStatus.ACTIVE)],
+    )
+
+    same_blurb = "Eason will miss Tuesday's game with a thigh issue; next chance to play is Wednesday."
+    # Seed initial Day-To-Day state
+    store.detect_changes(
+        roster,
+        {"tari eason": InjuryReport("Tari Eason", "HOU", "Day-To-Day", "Late addition to Tuesday's injury report.")},
+    )
+
+    # 1. Downgraded to Out with new blurb -> alerts
+    changes_out = store.detect_changes(
+        roster,
+        {"tari eason": InjuryReport("Tari Eason", "HOU", "Out", same_blurb, return_date="2026-12-30")},
+    )
+    assert len(changes_out) == 1
+    assert changes_out[0].previous_status == "Day-To-Day"
+    assert changes_out[0].current_status == "Out"
+
+    # 2. Overnight ESPN auto-revert Out -> Day-To-Day with IDENTICAL blurb -> suppressed, but state updates to Day-To-Day
+    changes_revert = store.detect_changes(
+        roster,
+        {"tari eason": InjuryReport("Tari Eason", "HOU", "Day-To-Day", same_blurb, return_date="2026-12-30")},
+    )
+    assert changes_revert == []
+    assert store.load()["p1"]["status"] == "Day-To-Day"
+
+    # 3. If downgraded back to Out later, or cleared to Healthy, alerts normally
+    changes_healthy = store.detect_changes(roster, {})
+    assert len(changes_healthy) == 1
+    assert changes_healthy[0].previous_status == "Day-To-Day"
+    assert changes_healthy[0].current_status == "Healthy"
+
+    # 4. Out -> Day-To-Day WITH a brand new blurb DOES alert
+    store.detect_changes(
+        roster,
+        {"tari eason": InjuryReport("Tari Eason", "HOU", "Out", same_blurb)},
+    )
+    changes_new_blurb = store.detect_changes(
+        roster,
+        {"tari eason": InjuryReport("Tari Eason", "HOU", "Day-To-Day", "Eason practiced Wednesday and is questionable.")},
+    )
+    assert len(changes_new_blurb) == 1
+    assert changes_new_blurb[0].current_status == "Day-To-Day"

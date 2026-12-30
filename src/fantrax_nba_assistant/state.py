@@ -9,6 +9,12 @@ from fantrax_nba_assistant.models import InjuryChange, InjuryReport, RosterStatu
 from fantrax_nba_assistant.normalize import normalize_player_name
 
 HEALTHY_STATUS = "Healthy"
+_OUT_STATUSES = {"out", "o"}
+_DTD_STATUSES = {"day-to-day", "dtd", "questionable", "gtd"}
+
+
+def _norm_comment(text: str) -> str:
+    return " ".join(text.split()).strip().lower()
 
 
 class InjuryStateStore:
@@ -75,7 +81,19 @@ class InjuryStateStore:
 
             prev = previous_state.get(key)
             prev_status = prev.get("status", HEALTHY_STATUS) if prev else HEALTHY_STATUS
-            if prev_status.strip().lower() != current_status.strip().lower():
+            prev_comment = prev.get("comment", "") if prev else ""
+            prev_norm = prev_status.strip().lower()
+            curr_norm = current_status.strip().lower()
+            if prev_norm != curr_norm:
+                # Suppress ESPN's automatic post-game Out -> Day-To-Day tag revert when the blurb text is unchanged
+                same_blurb_revert = (
+                    prev_norm in _OUT_STATUSES
+                    and curr_norm in _DTD_STATUSES
+                    and bool(_norm_comment(current_comment))
+                    and _norm_comment(current_comment) == _norm_comment(prev_comment)
+                )
+                if same_blurb_revert:
+                    continue
                 changes.append(
                     InjuryChange(
                         player_name=entry.name,
