@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections import Counter
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import date, timedelta
 
 from fantrax_nba_assistant.balance import SimPlayer, _expand_slots, _match_day_optimal, _parse_iso_date
 from fantrax_nba_assistant.models import InjuryReport, PlayerStats, RosterStatus, TeamRoster
@@ -55,7 +55,7 @@ class StreamCandidate:
 
 @dataclass(frozen=True)
 class StreamChainStep:
-    """One leg of a single-slot multi-add streaming plan across the matchup window."""
+    """One leg of a streaming plan across the matchup window."""
 
     player_name: str
     nba_team: str
@@ -66,6 +66,7 @@ class StreamChainStep:
     game_dates: tuple[date, ...]
     usable_games: int
     net_fpts_added: float
+    slot_index: int = 1
 
 
 @dataclass(frozen=True)
@@ -82,6 +83,9 @@ class StreamFinderResult:
     dropped_player_marginal_pts: float
     baseline_points: float
     total_open_slot_days: int
+    stream_slots: int = 1
+    dropped_players: list[tuple[str, float, float]] = field(default_factory=list)
+    total_dropped_marginal_pts: float = 0.0
     day_availability: list[DaySlotAvailability] = field(default_factory=list)
     candidates: list[StreamCandidate] = field(default_factory=list)
     chain_steps: list[StreamChainStep] = field(default_factory=list)
@@ -160,6 +164,7 @@ def _build_streaming_chain(
     slots: list[str],
     pool: list[SimPlayer],
     max_adds: int,
+    slot_index: int = 1,
 ) -> tuple[list[StreamChainStep], float, int]:
     """Find an optimal 1-roster-slot streaming sequence of up to `max_adds` sequential pickups.
 
@@ -310,12 +315,110 @@ def _build_streaming_chain(
                 game_dates=leg_dates,
                 usable_games=leg_used,
                 net_fpts_added=round(leg_gain, 1),
+                slot_index=slot_index,
             )
         )
 
     base_without_pts = sum(base_daily)
     net_vs_current_roster = round((base_without_pts + total_stream_gain_over_empty) - baseline_points, 1)
     return steps, net_vs_current_roster, total_usable
+
+
+def _generate_add_splits(stream_slots: int, max_adds: int) -> list[tuple[int, ...]]:
+    """Generate sensible allocations of `max_adds` across `stream_slots` streaming spots."""
+    if stream_slots <= 1:
+        return [(max_adds,)]
+    if max_adds <= stream_slots:
+        # 1 add per active slot up to max_adds
+        return [tuple(1 if i < max_adds else 0 for i in range(stream_slots))]
+    if stream_slots == 2:
+        # Test every valid (k1, k2) split with k1 >= 1 and k2 >= 1
+        return [(k1, max_adds - k1) for k1 in range(1, max_adds)]
+    # For 3+ slots, distribute evenly with remainder on earlier slots
+    base = max_adds // stream_slots
+    rem = max_adds % stream_slots
+    return [tuple(base + (1 if i < rem else 0) for i in range(stream_slots))]
+
+
+def _build_multi_slot_streaming_plan(
+    base_without_drops: list[SimPlayer],
+    baseline_points: float,
+    window_days: list[date],
+    schedule_by_date: dict[date, set[str]],
+    slots: list[str],
+    pool: list[SimPlayer],
+    *,
+    stream_slots: int,
+    max_adds: int,
+) -> tuple[list[StreamChainStep], float, int]:
+    """Optimize up to `stream_slots` concurrent streaming spots sharing `max_adds` total adds.
+
+    Sequentially commits each slot's chosen players onto their active date ranges before
+    optimizing the next slot so daily 4G/4F/2C limits and uniqueness are respected exactly.
+    """
+    if stream_slots <= 1:
+        return _build_streaming_chain(
+            base_without_drop=base_without_drops,
+            baseline_points=baseline_points,
+            window_days=window_days,
+            schedule_by_date=schedule_by_date,
+            slots=slots,
+            pool=pool,
+            max_adds=max_adds,
+            slot_index=1,
+        )
+
+    best_steps: list[StreamChainStep] = []
+    best_net = -1e9
+    best_usable = 0
+
+    for split in _generate_add_splits(stream_slots, max_adds):
+        working_roster = list(base_without_drops)
+        used_names: set[str] = set()
+        plan_steps: list[StreamChainStep] = []
+
+        for s_idx, slot_adds in enumerate(split, start=1):
+            if slot_adds <= 0:
+                continue
+            avail_pool = [p for p in pool if p.name not in used_names]
+            slot_steps, _, _ = _build_streaming_chain(
+                base_without_drop=working_roster,
+                baseline_points=baseline_points,
+                window_days=window_days,
+                schedule_by_date=schedule_by_date,
+                slots=slots,
+                pool=avail_pool,
+                max_adds=slot_adds,
+                slot_index=s_idx,
+            )
+            for st in slot_steps:
+                used_names.add(st.player_name)
+                plan_steps.append(st)
+                # Commit this leg onto working_roster for its exact active dates
+                working_roster.append(
+                    SimPlayer(
+                        name=st.player_name,
+                        nba_team=st.nba_team,
+                        primary_pos=st.positions[0] if st.positions else "G",
+                        eligible_positions=st.positions,
+                        fppg=st.fppg,
+                        available_from=st.start_day,
+                        dropped_on=st.end_day + timedelta(days=1),
+                    )
+                )
+
+        # Verify exact joint window total against current baseline roster
+        joint_mean, _, _ = _simulate_window_totals(working_roster, window_days, schedule_by_date, slots)
+        net_vs_base = round(joint_mean - baseline_points, 1)
+        total_usable = sum(st.usable_games for st in plan_steps)
+        if net_vs_base > best_net + 1e-6 or (abs(net_vs_base - best_net) <= 1e-6 and total_usable > best_usable):
+            best_net = net_vs_base
+            best_steps = plan_steps
+            best_usable = total_usable
+
+    if not best_steps:
+        return [], 0.0, 0
+    return best_steps, best_net, best_usable
 
 
 def find_streaming_targets(
@@ -332,7 +435,8 @@ def find_streaming_targets(
     drop_query: str = "",
     position_filter: str = "",
     fppg_source: str = "recent",
-    max_adds: int = 2,
+    stream_slots: int = 1,
+    max_adds: int | None = None,
     min_games: int = 5,
     top: int = 15,
     include_dtd: bool = False,
@@ -451,31 +555,56 @@ def find_streaming_targets(
             )
         )
 
-    # Choose the player being dropped to open the streaming slot (manual --drop or lowest marginal non-IR player)
-    non_ir_players = [p for p in my_sim_players if not p.is_ir]
-    dropped_player: SimPlayer | None = None
-    dropped_marginal = 0.0
-    if drop_query.strip():
-        resolved_key = resolve_player_name(drop_query, stats_by_name, {my_roster.team_id: my_roster})
-        dropped_player = next((p for p in my_sim_players if normalize_player_name(p.name) == resolved_key), None)
-        if dropped_player is not None:
-            without_drop = [p for p in my_sim_players if p.name != dropped_player.name]
-            pts_without, _, _ = _simulate_window_totals(without_drop, window_days, schedule_by_date, slots)
-            dropped_marginal = round(baseline_mean - pts_without, 1)
-    elif non_ir_players:
+    # Choose players being dropped to open `effective_slots` streaming spots
+    # (supports comma-separated --drop "Vucevic,Fears" or auto-selecting the N lowest-marginal non-IR players)
+    drop_queries = [q.strip() for q in drop_query.split(",") if q.strip()]
+    effective_slots = max(1, stream_slots, len(drop_queries))
+    resolved_max_adds = max_adds if max_adds is not None else (2 * effective_slots)
+
+    dropped_sim_players: list[SimPlayer] = []
+    dropped_records: list[tuple[str, float, float]] = []
+    remaining_for_drop = [p for p in my_sim_players if not p.is_ir]
+    working_drop_roster = list(my_sim_players)
+    working_pts = baseline_mean
+
+    for dq in drop_queries:
+        resolved_key = resolve_player_name(dq, stats_by_name, {my_roster.team_id: my_roster})
+        matched = next((p for p in working_drop_roster if normalize_player_name(p.name) == resolved_key), None)
+        if matched is not None and matched not in dropped_sim_players:
+            next_roster = [p for p in working_drop_roster if p.name != matched.name]
+            pts_after, _, _ = _simulate_window_totals(next_roster, window_days, schedule_by_date, slots)
+            marg = round(working_pts - pts_after, 1)
+            dropped_sim_players.append(matched)
+            dropped_records.append((matched.name, matched.fppg, marg))
+            working_drop_roster = next_roster
+            working_pts = pts_after
+            remaining_for_drop = [p for p in remaining_for_drop if p.name != matched.name]
+
+    while len(dropped_sim_players) < effective_slots and remaining_for_drop:
         best_drop: tuple[float, float, SimPlayer] | None = None
-        for cand_drop in non_ir_players:
-            without_c = [p for p in my_sim_players if p.name != cand_drop.name]
+        for cand_drop in remaining_for_drop:
+            without_c = [p for p in working_drop_roster if p.name != cand_drop.name]
             pts_without, _, _ = _simulate_window_totals(without_c, window_days, schedule_by_date, slots)
-            marg = baseline_mean - pts_without
+            marg = working_pts - pts_without
             key_tuple = (marg, cand_drop.fppg)
             if best_drop is None or key_tuple < (best_drop[0], best_drop[1]):
                 best_drop = (marg, cand_drop.fppg, cand_drop)
-        if best_drop is not None:
-            dropped_marginal = round(best_drop[0], 1)
-            dropped_player = best_drop[2]
+        if best_drop is None:
+            break
+        chosen_marg, _, chosen_p = best_drop
+        dropped_sim_players.append(chosen_p)
+        dropped_records.append((chosen_p.name, chosen_p.fppg, round(chosen_marg, 1)))
+        working_drop_roster = [p for p in working_drop_roster if p.name != chosen_p.name]
+        working_pts -= chosen_marg
+        remaining_for_drop = [p for p in remaining_for_drop if p.name != chosen_p.name]
 
-    base_without_drop = [p for p in my_sim_players if dropped_player is None or p.name != dropped_player.name]
+    dropped_player = dropped_sim_players[0] if dropped_sim_players else None
+    dropped_marginal = dropped_records[0][2] if dropped_records else 0.0
+    total_dropped_marginal = round(baseline_mean - working_pts, 1)
+
+    # Single-add table compares 1-for-1 (dropping the first/weakest drop -> adding 1 free agent)
+    base_without_first_drop = [p for p in my_sim_players if dropped_player is None or p.name != dropped_player.name]
+    base_without_all_drops = working_drop_roster
 
     # Collect all rostered players across the league
     rostered_keys = {normalize_player_name(e.name) for r in all_rosters.values() for e in r.entries}
@@ -525,7 +654,7 @@ def find_streaming_targets(
         waiver_sim_pool.append(w_sim)
 
         new_mean, new_med, usable = _simulate_window_totals(
-            base_without_drop + [w_sim],
+            base_without_first_drop + [w_sim],
             window_days,
             schedule_by_date,
             slots,
@@ -561,15 +690,16 @@ def find_streaming_targets(
 
     candidates.sort(key=lambda c: (c.net_fpts_added, c.usable_games, c.fppg), reverse=True)
 
-    # Optimal multi-add 1-slot streaming chain across the window
-    chain_steps, chain_net, chain_usable = _build_streaming_chain(
-        base_without_drop=base_without_drop,
+    # Optimal multi-slot / multi-add streaming chain across the window
+    chain_steps, chain_net, chain_usable = _build_multi_slot_streaming_plan(
+        base_without_drops=base_without_all_drops,
         baseline_points=baseline_mean,
         window_days=window_days,
         schedule_by_date=schedule_by_date,
         slots=slots,
         pool=waiver_sim_pool,
-        max_adds=max_adds,
+        stream_slots=effective_slots,
+        max_adds=resolved_max_adds,
     )
 
     return StreamFinderResult(
@@ -583,6 +713,9 @@ def find_streaming_targets(
         dropped_player_marginal_pts=dropped_marginal,
         baseline_points=round(baseline_mean, 1),
         total_open_slot_days=sum(len(d.open_slots) for d in day_availability),
+        stream_slots=effective_slots,
+        dropped_players=dropped_records,
+        total_dropped_marginal_pts=total_dropped_marginal,
         day_availability=day_availability,
         candidates=candidates[:top],
         chain_steps=chain_steps,
@@ -592,13 +725,20 @@ def find_streaming_targets(
 
 
 def format_stream_finder_report(result: StreamFinderResult) -> str:
-    """Format open active slot-days, ranked single-add streamers, and optimal multi-add chain."""
-    drop_note = (
-        f"Streaming slot via dropping: {result.dropped_player_name} "
-        f"({result.dropped_player_fppg:.1f} FP/G, {result.dropped_player_marginal_pts:.1f} marg pts in window)"
-        if result.dropped_player_name
-        else "Streaming into open roster spot (no drop needed)"
-    )
+    """Format open active slot-days, ranked single-add streamers, and optimal multi-slot/multi-add chain."""
+    if len(result.dropped_players) > 1:
+        drops_str = ", ".join(f"{name} ({fppg:.1f} FP/G, {marg:.1f} marg)" for name, fppg, marg in result.dropped_players)
+        drop_note = (
+            f"Streaming {result.stream_slots} spots via dropping: {drops_str} "
+            f"(combined {result.total_dropped_marginal_pts:.1f} marg pts in window)"
+        )
+    elif result.dropped_player_name:
+        drop_note = (
+            f"Streaming slot via dropping: {result.dropped_player_name} "
+            f"({result.dropped_player_fppg:.1f} FP/G, {result.dropped_player_marginal_pts:.1f} marg pts in window)"
+        )
+    else:
+        drop_note = "Streaming into open roster spot (no drop needed)"
 
     lines = [
         f"Waiver Streaming Optimizer: {result.team_name} ({result.window_label})",
@@ -640,17 +780,36 @@ def format_stream_finder_report(result: StreamFinderResult) -> str:
     if result.chain_steps:
         lines.append("")
         n_adds = len(result.chain_steps)
+        slot_hdr = f"{result.stream_slots}-SLOT"
         lines.append(
-            f"OPTIMAL 1-SLOT STREAMING CHAIN ({n_adds} add{'s' if n_adds != 1 else ''}, "
+            f"OPTIMAL {slot_hdr} STREAMING CHAIN ({n_adds} add{'s' if n_adds != 1 else ''}, "
             f"{result.chain_total_usable_games} usable games -> {result.chain_total_net_fpts:+.1f} net FPTS vs. current roster):"
         )
-        for idx, step in enumerate(result.chain_steps, start=1):
-            pos_s = "/".join(step.positions) if step.positions else "-"
-            dates_s = ", ".join(f"{d.strftime('%a')} {d.month}/{d.day}" for d in step.game_dates)
-            lines.append(
-                f"  Add {idx}: {step.player_name} ({step.nba_team}, {pos_s}, {step.fppg:.1f} FP/G) "
-                f"for {step.usable_games} game{'s' if step.usable_games != 1 else ''} [{dates_s}] "
-                f"-> +{step.net_fpts_added:.1f} gross slot pts"
-            )
+        if result.stream_slots > 1:
+            slot_indices = sorted({st.slot_index for st in result.chain_steps})
+            for s_idx in slot_indices:
+                drop_lbl = ""
+                if s_idx - 1 < len(result.dropped_players):
+                    d_name, d_fppg, d_marg = result.dropped_players[s_idx - 1]
+                    drop_lbl = f" (replacing {d_name}, {d_fppg:.1f} FP/G / {d_marg:.1f} marg)"
+                lines.append(f"  Spot {s_idx}{drop_lbl}:")
+                slot_steps = [st for st in result.chain_steps if st.slot_index == s_idx]
+                for leg_i, step in enumerate(slot_steps, start=1):
+                    pos_s = "/".join(step.positions) if step.positions else "-"
+                    dates_s = ", ".join(f"{d.strftime('%a')} {d.month}/{d.day}" for d in step.game_dates)
+                    lines.append(
+                        f"    Add {leg_i}: {step.player_name} ({step.nba_team}, {pos_s}, {step.fppg:.1f} FP/G) "
+                        f"for {step.usable_games} game{'s' if step.usable_games != 1 else ''} [{dates_s}] "
+                        f"-> +{step.net_fpts_added:.1f} gross slot pts"
+                    )
+        else:
+            for idx, step in enumerate(result.chain_steps, start=1):
+                pos_s = "/".join(step.positions) if step.positions else "-"
+                dates_s = ", ".join(f"{d.strftime('%a')} {d.month}/{d.day}" for d in step.game_dates)
+                lines.append(
+                    f"  Add {idx}: {step.player_name} ({step.nba_team}, {pos_s}, {step.fppg:.1f} FP/G) "
+                    f"for {step.usable_games} game{'s' if step.usable_games != 1 else ''} [{dates_s}] "
+                    f"-> +{step.net_fpts_added:.1f} gross slot pts"
+                )
 
     return "\n".join(lines)

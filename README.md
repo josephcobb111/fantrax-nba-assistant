@@ -94,8 +94,9 @@ fantrax-nba season-sim [--fppg-source blended|recent|season] [--playoff-spots 6]
 
 # Waiver-Wire Streaming Optimizer
 fantrax-nba stream-finder                           # Map open active slot-days & top streamers for current matchup week
+fantrax-nba stream-finder --slots 2 --adds 4        # Optimize 2 concurrent streaming spots across 4 weekly adds
 fantrax-nba stream-finder --period 12 --adds 3      # Plan a 3-add streaming chain for an upcoming scoring period
-fantrax-nba stream-finder [--drop "Vucevic"] [--pos F] [--fppg-source recent|season|blended]
+fantrax-nba stream-finder [--drop "Vucevic,Fears"] [--pos F] [--fppg-source recent|season|blended]
 ```
 
 ---

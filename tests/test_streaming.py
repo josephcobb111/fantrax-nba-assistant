@@ -95,3 +95,65 @@ def test_stream_finder_prefers_open_off_night_games_and_builds_2_add_chain():
     assert "Waiver Streaming Optimizer: Stream Squad" in report
     assert "OPEN ACTIVE SLOTS BY DAY:" in report
     assert "OPTIMAL 1-SLOT STREAMING CHAIN (2 adds, 2 usable games -> +62.0 net FPTS" in report
+
+
+def test_stream_finder_2_slots_avoids_duplicates_and_respects_daily_limits():
+    # 2-day window (Tue, Thu), limits: 2 G, 2 F.
+    # Roster has 1 star G + 2 weak bench G (0 marginal pts on Wed-only team T2).
+    # Opening 2 streaming spots drops both Weak G1 and Weak G2 and fills BOTH spots
+    # with distinct free agents across Tue and Thu without double-counting any player!
+    my_roster = TeamRoster(
+        team_id="me",
+        team_name="Two-Slot Squad",
+        period=11,
+        entries=[
+            RosterEntry("p1", "Star G", "T1", "G", ("G",), RosterStatus.ACTIVE),
+            RosterEntry("p2", "Weak G1", "T9", "G", ("G",), RosterStatus.RESERVE),
+            RosterEntry("p3", "Weak G2", "T9", "G", ("G",), RosterStatus.RESERVE),
+        ],
+    )
+    stats = {
+        "star g": PlayerStats("Star G", "T1", 14, season_games_played=20, recent_fppg=50.0, recent_median_fpts=50.0),
+        "weak g1": PlayerStats("Weak G1", "T9", 14, season_games_played=20, recent_fppg=10.0, recent_median_fpts=10.0),
+        "weak g2": PlayerStats("Weak G2", "T9", 14, season_games_played=20, recent_fppg=12.0, recent_median_fpts=12.0),
+        "fa alpha": PlayerStats("FA Alpha", "T2", 14, season_games_played=20, recent_fppg=32.0, recent_median_fpts=32.0),
+        "fa beta": PlayerStats("FA Beta", "T3", 14, season_games_played=20, recent_fppg=30.0, recent_median_fpts=30.0),
+        "fa gamma": PlayerStats("FA Gamma", "T4", 14, season_games_played=20, recent_fppg=28.0, recent_median_fpts=28.0),
+        "fa delta": PlayerStats("FA Delta", "T5", 14, season_games_played=20, recent_fppg=26.0, recent_median_fpts=26.0),
+    }
+    pos_map = {
+        "fa alpha": ("F",),
+        "fa beta": ("F",),
+        "fa gamma": ("F",),
+        "fa delta": ("F",),
+    }
+    window = [date(2026, 12, 29), date(2026, 12, 31)]
+    schedule = {
+        date(2026, 12, 29): {"T1", "T2", "T3"},  # Tue: FA Alpha (32) + FA Beta (30)
+        date(2026, 12, 31): {"T1", "T4", "T5"},  # Thu: FA Gamma (28) + FA Delta (26)
+    }
+
+    res = find_streaming_targets(
+        my_roster=my_roster,
+        all_rosters={"me": my_roster},
+        stats_by_name=stats,
+        injuries_by_name={},
+        schedule_by_date=schedule,
+        window_days=window,
+        active_limits={"G": 2, "F": 2},
+        player_positions_by_name=pos_map,
+        stream_slots=2,
+        max_adds=4,
+    )
+
+    assert res.stream_slots == 2
+    assert len(res.dropped_players) == 2
+    # All 4 distinct FAs picked across 2 spots x 2 days -> 32 + 30 + 28 + 26 = +116.0 net FPTS!
+    chosen_names = [st.player_name for st in res.chain_steps]
+    assert len(chosen_names) == len(set(chosen_names)) == 4
+    assert res.chain_total_net_fpts == 116.0
+    assert res.chain_total_usable_games == 4
+
+    report = format_stream_finder_report(res)
+    assert "OPTIMAL 2-SLOT STREAMING CHAIN (4 adds, 4 usable games -> +116.0 net FPTS" in report
+    assert "Spot 1" in report and "Spot 2" in report

@@ -201,7 +201,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_str.add_argument(
         "--drop",
         default="",
-        help="Player on your roster to drop for the streaming slot (default: lowest-marginal player)",
+        help="Comma-separated player(s) to drop for streaming spot(s) (default: lowest-marginal players)",
+    )
+    p_str.add_argument(
+        "--slots",
+        type=int,
+        default=1,
+        help="Number of concurrent roster spots to use for streaming (default: 1)",
     )
     p_str.add_argument(
         "--pos",
@@ -211,8 +217,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_str.add_argument(
         "--adds",
         type=int,
-        default=2,
-        help="Max sequential waiver adds for the 1-slot streaming chain (default: 2)",
+        default=None,
+        help="Max total waiver adds across all streaming spots (default: 2 per streaming spot)",
     )
     p_str.add_argument(
         "--top",
@@ -804,8 +810,9 @@ def cmd_stream_finder(
     period: int | None = None,
     days: int | None = None,
     drop: str = "",
+    slots: int = 1,
     pos: str = "",
-    adds: int = 2,
+    adds: int | None = None,
     top: int = 15,
     fppg_source: str = "recent",
     include_dtd: bool = False,
@@ -899,6 +906,7 @@ def cmd_stream_finder(
         drop_query=drop,
         position_filter=pos,
         fppg_source=fppg_source,
+        stream_slots=slots,
         max_adds=adds,
         top=top,
         include_dtd=include_dtd,
@@ -997,6 +1005,7 @@ def main(argv: list[str] | None = None) -> int:
                 period=args.period,
                 days=args.days,
                 drop=args.drop,
+                slots=args.slots,
                 pos=args.pos,
                 adds=args.adds,
                 top=args.top,
