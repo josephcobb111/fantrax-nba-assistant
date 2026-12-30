@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import date, timedelta
 
 from fantrax_nba_assistant.models import InjuryReport, PlayerStats, RosterEntry, RosterStatus, TeamRoster
 from fantrax_nba_assistant.normalize import normalize_player_name
@@ -43,6 +44,37 @@ class CounterOfferSuggestion:
 
 
 @dataclass(frozen=True)
+class TeamTradeSimResult:
+    """Schedule-based active-lineup simulation impact of a trade for one fantasy team."""
+
+    team_name: str
+    before_fp_week: float
+    after_fp_week: float
+    net_fp_week: float
+    before_benched_fp_week: float
+    after_benched_fp_week: float
+    empty_slots_before: dict[str, int] = field(default_factory=dict)
+    empty_slots_after: dict[str, int] = field(default_factory=dict)
+    outgoing_starts: list[tuple[str, int, int]] = field(default_factory=list)
+    incoming_starts: list[tuple[str, int, int]] = field(default_factory=list)
+    roster_counts_before: dict[str, int] = field(default_factory=dict)
+    roster_counts_after: dict[str, int] = field(default_factory=dict)
+    auto_drops: list[str] = field(default_factory=list)
+    waiver_adds: list[str] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class TradeContextSimulation:
+    """Dual-team schedule and roster-health simulation for one evaluation horizon."""
+
+    label: str
+    days_simulated: int
+    fppg_source: str
+    my_team: TeamTradeSimResult
+    partner_team: TeamTradeSimResult | None = None
+
+
+@dataclass(frozen=True)
 class TradeAssessment:
     """Full analytical evaluation of a proposed fantasy basketball trade."""
 
@@ -72,6 +104,8 @@ class TradeAssessment:
     get_median_total: float = 0.0
     median_delta: float = 0.0
     adjusted_median_delta: float = 0.0
+    context_simulations: list[TradeContextSimulation] = field(default_factory=list)
+    contextual_verdict: str = ""
 
 
 def resolve_player_name(
@@ -317,6 +351,11 @@ def evaluate_trade(
     player_positions_by_name: dict[str, tuple[str, ...]] | None = None,
     replacement_fppg: float | None = None,
     include_counters: bool = False,
+    daily_playing_teams: list[set[str]] | None = None,
+    near_term_days: int = 28,
+    max_roster_size: int | None = None,
+    fppg_source: str = "blended",
+    start_date: date | None = None,
 ) -> TradeAssessment:
     """Evaluate a proposed fantasy basketball trade across value, trend, floor, injury, waivers, and roster fit."""
     if not give_queries or not get_queries:
@@ -481,6 +520,58 @@ def evaluate_trade(
     partner_roster = (rosters or {}).get(next(iter(partner_ids))) if len(partner_ids) == 1 else None
     partner_name = partner_roster.team_name if partner_roster else ""
 
+    # Context evaluation: schedule-based active-lineup simulation (near-term return dates + steady-state healthy)
+    context_sims: list[TradeContextSimulation] = []
+    contextual_verdict = ""
+    if daily_playing_teams and my_roster is not None:
+        context_sims, contextual_verdict = _run_trade_context_simulations(
+            my_roster=my_roster,
+            partner_roster=partner_roster,
+            give_players=give_players,
+            get_players=get_players,
+            waiver_pickups=waiver_pickups,
+            drop_candidates=drop_candidates,
+            stats_by_name=stats_by_name,
+            injuries_by_name=injuries_by_name,
+            roster_lookup=roster_lookup,
+            player_positions_by_name=player_positions_by_name,
+            daily_playing_teams=daily_playing_teams,
+            active_limits=pos_limits or {"G": 4, "F": 4, "C": 2},
+            near_term_days=near_term_days,
+            max_roster_size=max_roster_size,
+            fppg_source=fppg_source,
+            start_date=start_date or date.today(),
+        )
+        if context_sims:
+            nt = context_sims[0]
+            ss = context_sims[-1] if len(context_sims) > 1 else None
+            if ss is not None:
+                msg = (
+                    f"Roster & schedule context ({fppg_source}): "
+                    f"{nt.my_team.net_fp_week:+.1f} FP/wk near-term ({nt.days_simulated}d), "
+                    f"{ss.my_team.net_fp_week:+.1f} FP/wk steady-state ({ss.days_simulated}d)"
+                )
+                if ss.partner_team is not None:
+                    msg += (
+                        f" | {ss.partner_team.team_name}: "
+                        f"{nt.partner_team.net_fp_week:+.1f} near-term, "
+                        f"{ss.partner_team.net_fp_week:+.1f} steady-state"
+                        if nt.partner_team is not None
+                        else f" | {ss.partner_team.team_name}: {ss.partner_team.net_fp_week:+.1f} steady-state"
+                    )
+                reasons.append(msg + ".")
+            else:
+                msg = f"Roster & schedule context ({nt.days_simulated}d, {fppg_source}): {nt.my_team.net_fp_week:+.1f} FP/wk"
+                if nt.partner_team is not None:
+                    msg += f" | {nt.partner_team.team_name}: {nt.partner_team.net_fp_week:+.1f} FP/wk"
+                reasons.append(msg + ".")
+
+            if contextual_verdict and contextual_verdict != verdict:
+                reasons.append(
+                    f"Isolation vs. context divergence: player stats alone rate {verdict}, "
+                    f"but active-slot fit & schedule rate {contextual_verdict}."
+                )
+
     counters: list[CounterOfferSuggestion] = []
     if include_counters and partner_roster is not None and blended_delta < 6.0:
         counters = suggest_counters(
@@ -522,7 +613,509 @@ def evaluate_trade(
         get_median_total=get_median,
         median_delta=median_delta,
         adjusted_median_delta=adjusted_median_delta,
+        context_simulations=context_sims,
+        contextual_verdict=contextual_verdict,
     )
+
+
+def _parse_return_date(raw: str | None) -> date | None:
+    if not raw:
+        return None
+    try:
+        return date.fromisoformat(str(raw).strip()[:10])
+    except ValueError:
+        return None
+
+
+def _profile_sim_fppg(profile: TradePlayerProfile, fppg_source: str) -> float:
+    src = fppg_source.strip().lower()
+    if src == "season":
+        return round(profile.season_fppg if profile.season_fppg > 0 else profile.recent_fppg, 2)
+    if src == "recent":
+        return round(profile.recent_fppg if profile.recent_fppg > 0 else profile.season_fppg, 2)
+    return round(profile.blended_fppg, 2)
+
+
+def _entry_sim_fppg(
+    entry: RosterEntry,
+    stats: PlayerStats | None,
+    fppg_source: str,
+) -> float:
+    seas = stats.season_fppg if (stats and stats.season_fppg is not None) else None
+    rec = stats.recent_fppg if (stats and stats.recent_fppg is not None) else None
+    fallback = entry.fantrax_fppg or 0.0
+    src = fppg_source.strip().lower()
+    if src == "season":
+        val = seas if seas is not None else (rec if rec is not None else fallback)
+    elif src == "recent":
+        val = rec if rec is not None else (seas if seas is not None else fallback)
+    else:
+        if seas is not None and rec is not None:
+            val = 0.5 * seas + 0.5 * rec
+        else:
+            val = seas if seas is not None else (rec if rec is not None else fallback)
+    return round(val, 2)
+
+
+def _count_sim_positions(players: list[object]) -> dict[str, int]:
+    counts: dict[str, int] = {}
+    for p in players:
+        pos = getattr(p, "primary_pos", "")
+        if pos:
+            counts[pos] = counts.get(pos, 0) + 1
+    return counts
+
+
+def _format_pos_split(counts: dict[str, int]) -> str:
+    parts = [f"{counts.get(pos, 0)}{pos}" for pos in ("G", "F", "C") if pos in counts or counts.get(pos, 0) > 0]
+    for pos in sorted(counts):
+        if pos not in {"G", "F", "C"} and counts[pos] > 0:
+            parts.append(f"{counts[pos]}{pos}")
+    return "/".join(parts) if parts else "-"
+
+
+def _build_trade_sim_roster(
+    roster: TeamRoster,
+    stats_by_name: dict[str, PlayerStats],
+    injuries_by_name: dict[str, InjuryReport],
+    *,
+    start_date: date,
+    end_date: date,
+    fppg_source: str,
+    steady_state: bool,
+    cap: int,
+    protected_keys: set[str],
+) -> tuple[list, list[str]]:
+    """Build legal-cap SimPlayers for one team in near-term return-date or steady-state healthy mode."""
+    from fantrax_nba_assistant.balance import SimPlayer
+
+    out_statuses = {"OUT", "O", "SUSPENDED", "INJ", "IR"}
+    players: list[SimPlayer] = []
+    auto_drops: list[str] = []
+
+    for entry in roster.entries:
+        is_ir = entry.roster_status == RosterStatus.INJURED_RESERVE
+        key = normalize_player_name(entry.name)
+        st = stats_by_name.get(key)
+        inj = injuries_by_name.get(key)
+        ret_date = _parse_return_date(inj.return_date if inj else None)
+        is_hard_out = inj is not None and inj.status.strip().upper() in out_statuses
+        fppg = _entry_sim_fppg(entry, st, fppg_source)
+        primary = entry.eligible_positions[0] if entry.eligible_positions else entry.slot_position
+        eligible = entry.eligible_positions if entry.eligible_positions else ((primary,) if primary else ())
+        nba_team = entry.nba_team or (st.nba_team if st else "")
+
+        if steady_state:
+            if is_ir and fppg <= 0:
+                continue
+            players.append(
+                SimPlayer(
+                    name=entry.name,
+                    nba_team=nba_team,
+                    primary_pos=primary,
+                    eligible_positions=eligible,
+                    fppg=fppg,
+                    is_ir=is_ir,
+                    is_out=False,
+                    available_from=None,
+                )
+            )
+        else:
+            if is_ir:
+                if ret_date is not None and ret_date <= end_date and fppg > 0:
+                    players.append(
+                        SimPlayer(
+                            name=entry.name,
+                            nba_team=nba_team,
+                            primary_pos=primary,
+                            eligible_positions=eligible,
+                            fppg=fppg,
+                            is_ir=True,
+                            is_out=False,
+                            available_from=max(ret_date, start_date),
+                        )
+                    )
+            else:
+                avail: date | None = None
+                hard_out_flag = False
+                if is_hard_out:
+                    if ret_date is not None and ret_date <= end_date:
+                        avail = max(ret_date, start_date)
+                    else:
+                        hard_out_flag = True
+                players.append(
+                    SimPlayer(
+                        name=entry.name,
+                        nba_team=nba_team,
+                        primary_pos=primary,
+                        eligible_positions=eligible,
+                        fppg=fppg,
+                        is_ir=False,
+                        is_out=hard_out_flag,
+                        available_from=avail,
+                    )
+                )
+
+    if steady_state:
+        if cap > 0 and len(players) > cap:
+            # Keep protected players first, then highest FP/G up to legal cap
+            protected = [p for p in players if normalize_player_name(p.name) in protected_keys]
+            others = [p for p in players if normalize_player_name(p.name) not in protected_keys]
+            others.sort(key=lambda p: p.fppg, reverse=True)
+            keep_n = max(0, cap - len(protected))
+            dropped = others[keep_n:]
+            players = protected + others[:keep_n]
+            for d in dropped:
+                auto_drops.append(f"{d.name} ({d.fppg:.1f})")
+    else:
+        # Enforce legal non-IR roster cap whenever IR players activate inside the window
+        returning_ir = sorted(
+            [p for p in players if p.is_ir and p.available_from is not None],
+            key=lambda p: (p.available_from or start_date, -p.fppg),
+        )
+        for ir_p in returning_ir:
+            ret_dt = ir_p.available_from or start_date
+            rostered_on_ret = [p for p in players if p.is_rostered_non_ir_on(ret_dt)]
+            if len(rostered_on_ret) <= cap:
+                continue
+            drop_pool = [
+                p for p in rostered_on_ret if not p.is_ir and p.dropped_on is None and normalize_player_name(p.name) not in protected_keys
+            ]
+            if not drop_pool:
+                drop_pool = [p for p in rostered_on_ret if not p.is_ir and p.dropped_on is None]
+            if not drop_pool:
+                continue
+            drop_pool.sort(key=lambda p: (p.is_out, -p.fppg), reverse=True)
+            victim = drop_pool[0]
+            idx = next(i for i, p in enumerate(players) if p.name == victim.name)
+            players[idx] = SimPlayer(
+                name=victim.name,
+                nba_team=victim.nba_team,
+                primary_pos=victim.primary_pos,
+                eligible_positions=victim.eligible_positions,
+                fppg=victim.fppg,
+                median_fppg=victim.median_fppg,
+                is_ir=victim.is_ir,
+                is_out=victim.is_out,
+                available_from=victim.available_from,
+                dropped_on=ret_dt,
+            )
+            auto_drops.append(f"{victim.name} (on {ret_dt.isoformat()} for {ir_p.name})")
+
+    return players, auto_drops
+
+
+def _profile_to_sim_player(
+    profile: TradePlayerProfile,
+    *,
+    fppg_source: str,
+    steady_state: bool,
+    start_date: date,
+    end_date: date,
+):
+    from fantrax_nba_assistant.balance import SimPlayer
+
+    out_statuses = {"OUT", "O", "SUSPENDED", "INJ", "IR"}
+    primary = profile.positions[0] if profile.positions else ""
+    eligible = profile.positions if profile.positions else ((primary,) if primary else ())
+    fppg = _profile_sim_fppg(profile, fppg_source)
+
+    if steady_state or profile.injury is None:
+        return SimPlayer(
+            name=profile.name,
+            nba_team=profile.nba_team,
+            primary_pos=primary,
+            eligible_positions=eligible,
+            fppg=fppg,
+        )
+
+    is_hard_out = profile.injury.status.strip().upper() in out_statuses
+    ret_date = _parse_return_date(profile.injury.return_date)
+    avail: date | None = None
+    hard_out_flag = False
+    if is_hard_out:
+        if ret_date is not None and ret_date <= end_date:
+            avail = max(ret_date, start_date)
+        else:
+            hard_out_flag = True
+
+    return SimPlayer(
+        name=profile.name,
+        nba_team=profile.nba_team,
+        primary_pos=primary,
+        eligible_positions=eligible,
+        fppg=fppg,
+        is_out=hard_out_flag,
+        available_from=avail,
+    )
+
+
+def _simulate_one_team_trade(
+    *,
+    roster: TeamRoster,
+    outgoing: list[TradePlayerProfile],
+    incoming: list[TradePlayerProfile],
+    waiver_adds_profiles: list[TradePlayerProfile],
+    explicit_drops_profiles: list[TradePlayerProfile],
+    stats_by_name: dict[str, PlayerStats],
+    injuries_by_name: dict[str, InjuryReport],
+    daily_playing_teams: list[set[str]],
+    active_limits: dict[str, int],
+    start_date: date,
+    fppg_source: str,
+    steady_state: bool,
+    max_roster_size: int | None,
+) -> TeamTradeSimResult:
+    """Simulate before vs. after optimal daily lineups for one team in a trade."""
+    from fantrax_nba_assistant.balance import simulate_schedule
+
+    days = len(daily_playing_teams)
+    weeks = max(days / 7.0, 1e-6)
+    end_date = start_date + timedelta(days=max(days - 1, 0))
+
+    non_ir_count = sum(1 for e in roster.entries if e.roster_status != RosterStatus.INJURED_RESERVE)
+    cap = max_roster_size if (max_roster_size is not None and non_ir_count >= max_roster_size - 2) else non_ir_count
+
+    out_keys = {normalize_player_name(p.name) for p in outgoing}
+    in_keys = {normalize_player_name(p.name) for p in incoming}
+
+    base_players, base_auto_drops = _build_trade_sim_roster(
+        roster=roster,
+        stats_by_name=stats_by_name,
+        injuries_by_name=injuries_by_name,
+        start_date=start_date,
+        end_date=end_date,
+        fppg_source=fppg_source,
+        steady_state=steady_state,
+        cap=cap,
+        protected_keys=out_keys,
+    )
+    b_cap, b_str, b_pp, b_emp = simulate_schedule(base_players, daily_playing_teams, active_limits, start_date=start_date)
+
+    # Construct post-trade roster
+    post_players = [p for p in base_players if normalize_player_name(p.name) not in out_keys]
+    in_sim_players = [
+        _profile_to_sim_player(p, fppg_source=fppg_source, steady_state=steady_state, start_date=start_date, end_date=end_date)
+        for p in incoming
+    ]
+    post_players.extend(in_sim_players)
+
+    waiver_add_names: list[str] = []
+    trade_drop_names: list[str] = list(base_auto_drops)
+    slot_diff = len(outgoing) - len(incoming)
+
+    if slot_diff > 0 and waiver_adds_profiles:
+        for wp in waiver_adds_profiles[:slot_diff]:
+            post_players.append(
+                _profile_to_sim_player(wp, fppg_source=fppg_source, steady_state=steady_state, start_date=start_date, end_date=end_date)
+            )
+            waiver_add_names.append(wp.name)
+    elif slot_diff < 0:
+        need_drops = abs(slot_diff)
+        dropped_keys: set[str] = set()
+        for dp in explicit_drops_profiles:
+            if len(dropped_keys) >= need_drops:
+                break
+            dk = normalize_player_name(dp.name)
+            if dk not in in_keys and any(normalize_player_name(p.name) == dk for p in post_players):
+                post_players = [p for p in post_players if normalize_player_name(p.name) != dk]
+                dropped_keys.add(dk)
+                trade_drop_names.append(f"{dp.name} (trade drop)")
+        while len(dropped_keys) < need_drops:
+            rem = [p for p in post_players if normalize_player_name(p.name) not in in_keys and not p.is_ir]
+            if not rem:
+                break
+            rem.sort(key=lambda p: (p.is_out, -p.fppg), reverse=True)
+            victim = rem[0]
+            post_players = [p for p in post_players if p.name != victim.name]
+            dropped_keys.add(normalize_player_name(victim.name))
+            trade_drop_names.append(f"{victim.name} (trade drop)")
+
+    n_cap, n_str, n_pp, n_emp = simulate_schedule(post_players, daily_playing_teams, active_limits, start_date=start_date)
+
+    # Track starts/scheduled for every outgoing and incoming (+waiver add) player
+    out_starts: list[tuple[str, int, int]] = []
+    for p in outgoing:
+        match_name = next((k for k in b_pp if normalize_player_name(k) == normalize_player_name(p.name)), p.name)
+        m = b_pp.get(match_name, {"starts": 0.0, "sched": 0.0})
+        out_starts.append((p.name, int(m["starts"]), int(m["sched"])))
+
+    in_starts: list[tuple[str, int, int]] = []
+    for p in list(incoming) + list(waiver_adds_profiles[: max(0, slot_diff)]):
+        match_name = next((k for k in n_pp if normalize_player_name(k) == normalize_player_name(p.name)), p.name)
+        m = n_pp.get(match_name, {"starts": 0.0, "sched": 0.0})
+        in_starts.append((p.name, int(m["starts"]), int(m["sched"])))
+
+    # Active positional counts (for steady-state, exact 15-man counts; for near-term, non-dropped counts at end of window)
+    if steady_state:
+        counts_before = _count_sim_positions(base_players)
+        counts_after = _count_sim_positions(post_players)
+    else:
+        counts_before = _count_sim_positions([p for p in base_players if p.is_rostered_non_ir_on(end_date)])
+        counts_after = _count_sim_positions([p for p in post_players if p.is_rostered_non_ir_on(end_date)])
+
+    return TeamTradeSimResult(
+        team_name=roster.team_name,
+        before_fp_week=round(b_cap / weeks, 1),
+        after_fp_week=round(n_cap / weeks, 1),
+        net_fp_week=round((n_cap - b_cap) / weeks, 1),
+        before_benched_fp_week=round(b_str / weeks, 1),
+        after_benched_fp_week=round(n_str / weeks, 1),
+        empty_slots_before=b_emp,
+        empty_slots_after=n_emp,
+        outgoing_starts=out_starts,
+        incoming_starts=in_starts,
+        roster_counts_before=counts_before,
+        roster_counts_after=counts_after,
+        auto_drops=trade_drop_names,
+        waiver_adds=waiver_add_names,
+    )
+
+
+def _contextual_verdict_from_net(weighted_net_fp_week: float) -> str:
+    if weighted_net_fp_week >= 20.0:
+        return "STRONG ACCEPT"
+    if weighted_net_fp_week >= 7.0:
+        return "LEAN ACCEPT"
+    if weighted_net_fp_week > -7.0:
+        return "FAIR / TOSS-UP"
+    if weighted_net_fp_week > -20.0:
+        return "LEAN DECLINE"
+    return "DECLINE"
+
+
+def _run_trade_context_simulations(
+    *,
+    my_roster: TeamRoster,
+    partner_roster: TeamRoster | None,
+    give_players: list[TradePlayerProfile],
+    get_players: list[TradePlayerProfile],
+    waiver_pickups: list[TradePlayerProfile],
+    drop_candidates: list[TradePlayerProfile],
+    stats_by_name: dict[str, PlayerStats],
+    injuries_by_name: dict[str, InjuryReport],
+    roster_lookup: dict[str, tuple[RosterEntry, TeamRoster]],
+    player_positions_by_name: dict[str, tuple[str, ...]] | None,
+    daily_playing_teams: list[set[str]],
+    active_limits: dict[str, int],
+    near_term_days: int,
+    max_roster_size: int | None,
+    fppg_source: str,
+    start_date: date,
+) -> tuple[list[TradeContextSimulation], str]:
+    """Run near-term (return-date timeline) and steady-state (healthy full roster) simulations."""
+    if not daily_playing_teams:
+        return [], ""
+
+    slot_diff = len(give_players) - len(get_players)
+    partner_waiver_adds: list[TradePlayerProfile] = []
+    if partner_roster is not None and slot_diff < 0:
+        partner_waiver_adds = find_best_waiver_pickups(
+            stats_by_name=stats_by_name,
+            injuries_by_name=injuries_by_name,
+            roster_lookup=roster_lookup,
+            player_positions_by_name=player_positions_by_name,
+            limit=abs(slot_diff),
+        )
+
+    nt_days = min(max(1, near_term_days), len(daily_playing_teams))
+    nt_schedule = daily_playing_teams[:nt_days]
+
+    sims: list[TradeContextSimulation] = []
+
+    # Scenario 1: Near-term return-date timeline
+    my_nt = _simulate_one_team_trade(
+        roster=my_roster,
+        outgoing=give_players,
+        incoming=get_players,
+        waiver_adds_profiles=waiver_pickups if slot_diff > 0 else [],
+        explicit_drops_profiles=drop_candidates if slot_diff < 0 else [],
+        stats_by_name=stats_by_name,
+        injuries_by_name=injuries_by_name,
+        daily_playing_teams=nt_schedule,
+        active_limits=active_limits,
+        start_date=start_date,
+        fppg_source=fppg_source,
+        steady_state=False,
+        max_roster_size=max_roster_size,
+    )
+    opp_nt = (
+        _simulate_one_team_trade(
+            roster=partner_roster,
+            outgoing=get_players,
+            incoming=give_players,
+            waiver_adds_profiles=partner_waiver_adds if slot_diff < 0 else [],
+            explicit_drops_profiles=[],
+            stats_by_name=stats_by_name,
+            injuries_by_name=injuries_by_name,
+            daily_playing_teams=nt_schedule,
+            active_limits=active_limits,
+            start_date=start_date,
+            fppg_source=fppg_source,
+            steady_state=False,
+            max_roster_size=max_roster_size,
+        )
+        if partner_roster is not None
+        else None
+    )
+    sims.append(
+        TradeContextSimulation(
+            label=f"NEAR-TERM TIMELINE (next {nt_days}d, current injuries + return dates)",
+            days_simulated=nt_days,
+            fppg_source=fppg_source,
+            my_team=my_nt,
+            partner_team=opp_nt,
+        )
+    )
+
+    # Scenario 2: Steady-state healthy full roster (removes short-term injury noise)
+    ss_days = len(daily_playing_teams)
+    my_ss = _simulate_one_team_trade(
+        roster=my_roster,
+        outgoing=give_players,
+        incoming=get_players,
+        waiver_adds_profiles=waiver_pickups if slot_diff > 0 else [],
+        explicit_drops_profiles=drop_candidates if slot_diff < 0 else [],
+        stats_by_name=stats_by_name,
+        injuries_by_name=injuries_by_name,
+        daily_playing_teams=daily_playing_teams,
+        active_limits=active_limits,
+        start_date=start_date,
+        fppg_source=fppg_source,
+        steady_state=True,
+        max_roster_size=max_roster_size,
+    )
+    opp_ss = (
+        _simulate_one_team_trade(
+            roster=partner_roster,
+            outgoing=get_players,
+            incoming=give_players,
+            waiver_adds_profiles=partner_waiver_adds if slot_diff < 0 else [],
+            explicit_drops_profiles=[],
+            stats_by_name=stats_by_name,
+            injuries_by_name=injuries_by_name,
+            daily_playing_teams=daily_playing_teams,
+            active_limits=active_limits,
+            start_date=start_date,
+            fppg_source=fppg_source,
+            steady_state=True,
+            max_roster_size=max_roster_size,
+        )
+        if partner_roster is not None
+        else None
+    )
+    sims.append(
+        TradeContextSimulation(
+            label=f"STEADY-STATE HEALTHY (next {ss_days}d, full active rosters)",
+            days_simulated=ss_days,
+            fppg_source=fppg_source,
+            my_team=my_ss,
+            partner_team=opp_ss,
+        )
+    )
+
+    weighted_net = 0.4 * my_nt.net_fp_week + 0.6 * my_ss.net_fp_week
+    return sims, _contextual_verdict_from_net(weighted_net)
 
 
 def _build_trade_reasons(
@@ -728,8 +1321,14 @@ def format_trade_report(assessment: TradeAssessment) -> str:
         f"{'Side':<5} {'Player':<22} {'Pos':<4} {'GP':>3} {'Seas':>6} {'Med':>6} {'L14':>6} "
         f"{'FP/M':>6} {'P10':>5} {'P90':>5} {'CV%':>5}  Injury"
     )
+    verdict_line = f"Trade Assessment{partner_hdr}: {assessment.verdict}"
+    if assessment.contextual_verdict:
+        verdict_line = (
+            f"Trade Assessment{partner_hdr}: {assessment.verdict} (Stats) | " f"{assessment.contextual_verdict} (Roster & Schedule Context)"
+        )
+
     lines = [
-        f"Trade Assessment{partner_hdr}: {assessment.verdict}",
+        verdict_line,
         "",
         header,
         "-" * 95,
@@ -787,6 +1386,31 @@ def format_trade_report(assessment: TradeAssessment) -> str:
     lines.append("KEY TAKEAWAYS:")
     for reason in assessment.reasons:
         lines.append(f"- {reason}")
+
+    if assessment.context_simulations:
+        lines.append("")
+        lines.append("ROSTER & SCHEDULE CONTEXT (Optimal Daily Active-Slot Simulation):")
+        for sim in assessment.context_simulations:
+            lines.append(f"  [{sim.label} | {sim.fppg_source} FP/G]")
+            teams_to_show = [("YOU", sim.my_team)]
+            if sim.partner_team is not None:
+                teams_to_show.append(("OPP", sim.partner_team))
+            for role_lbl, t in teams_to_show:
+                pos_b = _format_pos_split(t.roster_counts_before)
+                pos_a = _format_pos_split(t.roster_counts_after)
+                pos_note = f" | Depth: {pos_b} -> {pos_a}" if pos_b != pos_a else f" | Depth: {pos_a}"
+                lines.append(
+                    f"    {role_lbl} ({t.team_name}): {t.before_fp_week:.1f} -> {t.after_fp_week:.1f} FP/wk "
+                    f"({t.net_fp_week:+.1f} FP/wk) | Benched: {t.before_benched_fp_week:.1f} -> {t.after_benched_fp_week:.1f} FP/wk"
+                    f"{pos_note}"
+                )
+                out_str = ", ".join(f"{n} {s}/{g}" for n, s, g in t.outgoing_starts)
+                in_str = ", ".join(f"{n} {s}/{g}" for n, s, g in t.incoming_starts)
+                lines.append(f"      Starts (out -> in): {out_str}  ->  {in_str}")
+                if t.auto_drops:
+                    lines.append(f"      Cap/trade drops: {', '.join(t.auto_drops)}")
+                if t.waiver_adds:
+                    lines.append(f"      Waiver add(s) included: {', '.join(t.waiver_adds)}")
 
     if slot_diff > 0 and assessment.waiver_pickups:
         lines.append("")

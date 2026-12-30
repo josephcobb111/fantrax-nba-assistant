@@ -80,8 +80,8 @@ fantrax-nba lineup-check [--days 7] [--period N] [--always-notify]
 fantrax-nba injury-check [--dry-run] [--alert-all-first-run]
 fantrax-nba run-all --always-notify                 # Weekly lineup heartbeat + injury check
 
-# Trade Assessment
-fantrax-nba trade-check --give "Harden,Harper" --get "Siakam,Herro" [--counters] [--replacement-fppg 30.0]
+# Trade Assessment (Isolation Stats + Roster & Schedule Context)
+fantrax-nba trade-check --give "Harden,Harper" --get "Siakam,Herro" [--counters] [--days 28] [--fppg-source blended|recent|season] [--no-sim] [--replacement-fppg 30.0]
 
 # Roster Positional-Balance Simulation
 fantrax-nba balance-check                           # 28d return-date-aware sim (activates IR & drops on return date)

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import sys
+from datetime import date, timedelta
 from pathlib import Path
 
 from fantrax_nba_assistant.analyzer import analyze_weekly_lineups, format_validation_report, format_weekly_lineup_report, validate_scoring
@@ -108,6 +109,23 @@ def build_parser() -> argparse.ArgumentParser:
         type=float,
         default=None,
         help="Override waiver/bench replacement FP/G for uneven (e.g. 2-for-1) trades",
+    )
+    p_trade.add_argument(
+        "--days",
+        type=int,
+        default=28,
+        help="Near-term schedule simulation window in days (default: 28; steady-state runs max(42, days))",
+    )
+    p_trade.add_argument(
+        "--fppg-source",
+        choices=["blended", "recent", "season"],
+        default="blended",
+        help="Player FP/G basis for schedule context simulation (default: blended)",
+    )
+    p_trade.add_argument(
+        "--no-sim",
+        action="store_true",
+        help="Skip NBA schedule simulation and evaluate player stats in isolation only",
     )
 
     # balance-check
@@ -615,8 +633,11 @@ def cmd_trade_check(
     get: str,
     include_counters: bool = False,
     replacement_fppg: float | None = None,
+    days: int = 28,
+    fppg_source: str = "blended",
+    no_sim: bool = False,
 ) -> int:
-    """Evaluate a proposed fantasy basketball trade and optionally suggest counter-offers."""
+    """Evaluate a proposed fantasy basketball trade in isolation (stats) and context (rosters + schedule)."""
     give_list = [p.strip() for p in give.split(",") if p.strip()]
     get_list = [p.strip() for p in get.split(",") if p.strip()]
 
@@ -631,13 +652,17 @@ def cmd_trade_check(
     rosters = None
     my_team_id = cfg.team_id
     pos_limits: dict[str, int] = {}
+    max_roster_size: int | None = None
     player_positions_by_name: dict[str, tuple[str, ...]] = {}
 
     if cfg.league_id and cfg.league_id != "your_league_id_here":
         league_info = fantrax.get_league_info(cfg.league_id) if not fantrax.uses_web_api else None
         players_by_id = fantrax.get_nba_players() if not fantrax.uses_web_api else None
         if isinstance(league_info, dict):
-            constraints = (league_info.get("rosterInfo") or {}).get("positionConstraints") or {}
+            roster_info = league_info.get("rosterInfo") or {}
+            if roster_info.get("maxTotalPlayers") is not None:
+                max_roster_size = int(roster_info["maxTotalPlayers"])
+            constraints = roster_info.get("positionConstraints") or {}
             for pos_name, rule in constraints.items():
                 if isinstance(rule, dict) and rule.get("maxActive") is not None:
                     pos_limits[str(pos_name).upper()] = int(rule["maxActive"])
@@ -663,6 +688,15 @@ def cmd_trade_check(
             if len(matches) == 1:
                 my_team_id = matches[0]
 
+    today = date.today()
+    daily_teams: list[set[str]] | None = None
+    if rosters and not no_sim:
+        total_sim_days = max(42, days)
+        end_d = today + timedelta(days=total_sim_days - 1)
+        sched_map = nba_stats.get_season_schedule_by_date(start_date=today, end_date=end_d)
+        if isinstance(sched_map, dict) and sched_map:
+            daily_teams = [sched_map.get(today + timedelta(days=offset), set()) for offset in range(total_sim_days)]
+
     assessment = evaluate_trade(
         give_queries=give_list,
         get_queries=get_list,
@@ -674,6 +708,11 @@ def cmd_trade_check(
         player_positions_by_name=player_positions_by_name,
         replacement_fppg=replacement_fppg,
         include_counters=include_counters,
+        daily_playing_teams=daily_teams,
+        near_term_days=days,
+        max_roster_size=max_roster_size,
+        fppg_source=fppg_source,
+        start_date=today,
     )
     print(format_trade_report(assessment))
     return 0
@@ -1244,6 +1283,9 @@ def main(argv: list[str] | None = None) -> int:
                 get=args.get,
                 include_counters=args.counters,
                 replacement_fppg=args.replacement_fppg,
+                days=args.days,
+                fppg_source=args.fppg_source,
+                no_sim=args.no_sim,
             )
 
         if args.command == "balance-check":

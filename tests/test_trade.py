@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import date
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -405,3 +406,144 @@ def test_trade_report_tracks_and_displays_median_delta():
     report = format_trade_report(assessment)
     assert "Med" in report
     assert "+7.50 Med(P50)" in report
+
+
+def test_trade_context_simulation_exposes_isolation_vs_roster_fit_divergence():
+    """Equal-FP/G 1-for-1 trade is TOSS-UP in isolation but STRONG ACCEPT in active-slot context."""
+    stats = {
+        "guard a": PlayerStats("Guard A", "BOS", 14, season_games_played=25, season_fppg=40.0, recent_fppg=40.0),
+        "guard b": PlayerStats("Guard B", "BOS", 14, season_games_played=25, season_fppg=33.0, recent_fppg=33.0),
+        "forward x": PlayerStats("Forward X", "NYK", 14, season_games_played=25, season_fppg=40.0, recent_fppg=40.0),
+        "forward y": PlayerStats("Forward Y", "NYK", 14, season_games_played=25, season_fppg=33.0, recent_fppg=33.0),
+    }
+    rosters = {
+        "my_team": TeamRoster(
+            team_id="my_team",
+            team_name="GuardHeavy",
+            period=70,
+            entries=[
+                RosterEntry("p1", "Guard A", "BOS", "G", ("G",), RosterStatus.ACTIVE),
+                RosterEntry("p2", "Guard B", "BOS", "G", ("G",), RosterStatus.RESERVE),
+            ],
+        ),
+        "opp_team": TeamRoster(
+            team_id="opp_team",
+            team_name="ForwardHeavy",
+            period=70,
+            entries=[
+                RosterEntry("p3", "Forward X", "NYK", "F", ("F",), RosterStatus.ACTIVE),
+                RosterEntry("p4", "Forward Y", "NYK", "F", ("F",), RosterStatus.RESERVE),
+            ],
+        ),
+    }
+    # Both BOS and NYK play every other day across 14 days (7 games each) with 1G / 1F active slots
+    schedule = [{"BOS", "NYK"} if i % 2 == 0 else set() for i in range(14)]
+
+    assessment = evaluate_trade(
+        give_queries=["Guard B"],
+        get_queries=["Forward Y"],
+        stats_by_name=stats,
+        injuries_by_name={},
+        rosters=rosters,
+        my_team_id="my_team",
+        pos_limits={"G": 1, "F": 1},
+        daily_playing_teams=schedule,
+        near_term_days=14,
+        start_date=date(2026, 12, 29),
+    )
+
+    # Isolation: identical 33.0 FP/G players
+    assert assessment.season_delta == 0.0
+    assert assessment.verdict == "FAIR / TOSS-UP"
+
+    # Context: Guard B was benched 0/7 behind Guard A, while Forward Y starts 7/7 -> huge gain for both teams
+    assert len(assessment.context_simulations) == 2
+    nt = assessment.context_simulations[0]
+    assert nt.my_team.net_fp_week > 100.0
+    assert nt.partner_team is not None
+    assert nt.partner_team.net_fp_week > 100.0
+    assert nt.my_team.outgoing_starts == [("Guard B", 0, 7)]
+    assert nt.my_team.incoming_starts == [("Forward Y", 7, 7)]
+    assert assessment.contextual_verdict == "STRONG ACCEPT"
+    assert any("Isolation vs. context divergence" in r for r in assessment.reasons)
+
+    report = format_trade_report(assessment)
+    assert "(Stats) | STRONG ACCEPT (Roster & Schedule Context)" in report
+    assert "ROSTER & SCHEDULE CONTEXT" in report
+    assert "Guard B 0/7  ->  Forward Y 7/7" in report
+
+
+def test_trade_context_simulation_handles_ir_return_auto_drop_and_uneven_waiver_add():
+    """Verify IR activation auto-drop enforces roster cap and 2-for-1 includes waiver add + partner drop."""
+    stats = {
+        "star g": PlayerStats("Star G", "BOS", 14, season_games_played=25, season_fppg=50.0, recent_fppg=50.0),
+        "mid g": PlayerStats("Mid G", "BOS", 14, season_games_played=25, season_fppg=32.0, recent_fppg=32.0),
+        "weak g": PlayerStats("Weak G", "BOS", 14, season_games_played=25, season_fppg=20.0, recent_fppg=20.0),
+        "ir g": PlayerStats("IR G", "BOS", 14, season_games_played=20, season_fppg=42.0, recent_fppg=42.0),
+        "elite f": PlayerStats("Elite F", "NYK", 14, season_games_played=25, season_fppg=46.0, recent_fppg=46.0),
+        "opp f": PlayerStats("Opp F", "NYK", 14, season_games_played=25, season_fppg=30.0, recent_fppg=30.0),
+        "opp bench": PlayerStats("Opp Bench", "NYK", 14, season_games_played=25, season_fppg=18.0, recent_fppg=18.0),
+        "waiver f": PlayerStats("Waiver F", "LAL", 14, season_games_played=25, season_fppg=28.0, recent_fppg=28.0),
+    }
+    rosters = {
+        "my_team": TeamRoster(
+            team_id="my_team",
+            team_name="MyTeam",
+            period=70,
+            entries=[
+                RosterEntry("p1", "Star G", "BOS", "G", ("G",), RosterStatus.ACTIVE),
+                RosterEntry("p2", "Mid G", "BOS", "G", ("G",), RosterStatus.ACTIVE),
+                RosterEntry("p3", "Weak G", "BOS", "G", ("G",), RosterStatus.RESERVE),
+                RosterEntry("p4", "IR G", "BOS", "G", ("G",), RosterStatus.INJURED_RESERVE),
+            ],
+        ),
+        "opp_team": TeamRoster(
+            team_id="opp_team",
+            team_name="OppTeam",
+            period=70,
+            entries=[
+                RosterEntry("p5", "Elite F", "NYK", "F", ("F",), RosterStatus.ACTIVE),
+                RosterEntry("p6", "Opp F", "NYK", "F", ("F",), RosterStatus.ACTIVE),
+                RosterEntry("p7", "Opp Bench", "NYK", "F", ("F",), RosterStatus.RESERVE),
+            ],
+        ),
+    }
+    injuries = {
+        "ir g": InjuryReport("IR G", "BOS", "Out", "Returning soon", return_date="2027-01-05"),
+    }
+    pos_map = {
+        "star g": ("G",),
+        "mid g": ("G",),
+        "weak g": ("G",),
+        "ir g": ("G",),
+        "elite f": ("F",),
+        "opp f": ("F",),
+        "opp bench": ("F",),
+        "waiver f": ("F",),
+    }
+    schedule = [{"BOS", "NYK", "LAL"} for _ in range(14)]
+
+    assessment = evaluate_trade(
+        give_queries=["Mid G", "Weak G"],
+        get_queries=["Elite F"],
+        stats_by_name=stats,
+        injuries_by_name=injuries,
+        rosters=rosters,
+        my_team_id="my_team",
+        pos_limits={"G": 1, "F": 2},
+        player_positions_by_name=pos_map,
+        daily_playing_teams=schedule,
+        near_term_days=14,
+        max_roster_size=3,
+        start_date=date(2026, 12, 29),
+    )
+
+    assert len(assessment.context_simulations) == 2
+    nt = assessment.context_simulations[0]
+    assert nt.my_team.waiver_adds == ["Waiver F"]
+    assert nt.partner_team is not None
+    assert any("Opp Bench" in d for d in nt.partner_team.auto_drops)
+    # In steady-state healthy (cap=3), my_team drops Weak G? Weak G is protected (outgoing), so cap stays legal
+    ss = assessment.context_simulations[1]
+    assert sum(ss.my_team.roster_counts_before.values()) == 3
+    assert sum(ss.my_team.roster_counts_after.values()) == 3
