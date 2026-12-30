@@ -242,3 +242,43 @@ def test_cli_playoff_sim_smoke(tmp_path: Path, capsys, monkeypatch):
     out = capsys.readouterr().out
     assert "Playoff Bracket Simulation (Periods 19-21): Beta Two" in out
     assert "Projected Champion (Bracket Path): #2 Beta Two" in out
+    assert "SEEDING SENSITIVITY — WHAT IF Beta Two STARTS AT SEED #1..#6?:" in out
+
+
+def test_seed_sensitivity_evaluates_all_six_seeds_and_quantifies_bye_value():
+    rosters, stats, standings, po_periods, schedule = _make_six_team_league()
+
+    result = simulate_playoffs(
+        my_team_id="t2",
+        rosters=rosters,
+        standings=standings,
+        regular_season_periods=[],
+        playoff_periods=po_periods,
+        has_league_median=True,
+        stats_by_name=stats,
+        injuries_by_name={},
+        schedule_by_date=schedule,
+        active_limits={"G": 1, "F": 1, "C": 1},
+        max_roster_size=3,
+        seed_source="current",
+        today=date(2027, 2, 25),
+    )
+
+    sens = result.seed_sensitivity
+    assert len(sens) == 6
+    assert [r.target_seed for r in sens] == [1, 2, 3, 4, 5, 6]
+    # Seed #2 is the baseline projected seed -> delta == 0.0 and matches my_team_odds
+    assert sens[1].is_projected_seed is True
+    assert sens[1].champ_prob_delta == 0.0
+    assert result.my_team_odds is not None
+    assert sens[1].win_champ_prob == result.my_team_odds.win_champ_prob
+    # Seeds #1 and #2 have Round 1 BYE (100% Semis), Seeds #3..#6 play Round 1
+    assert sens[0].r1_opponent == "BYE"
+    assert sens[1].r1_opponent == "BYE"
+    assert sens[0].make_semis_prob == 1.0
+    assert sens[1].make_semis_prob == 1.0
+    assert all(r.r1_opponent != "BYE" for r in sens[2:])
+    # Top-2 Bye seeds should yield strictly higher championship odds than non-bye seeds on average
+    bye_avg = 0.5 * (sens[0].win_champ_prob + sens[1].win_champ_prob)
+    no_bye_avg = sum(r.win_champ_prob for r in sens[2:]) / 4.0
+    assert bye_avg > no_bye_avg

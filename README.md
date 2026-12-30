@@ -95,7 +95,7 @@ fantrax-nba season-sim --model-streaming            # Fold manager streaming lif
 fantrax-nba season-sim [--fppg-source blended|recent|season] [--playoff-spots 6] [--close-margin 50] [--drop "Player"]
 
 # 6-Team Playoff Bracket Forecast (Top-2 Byes, Periods 19-21)
-fantrax-nba playoff-sim                             # Forecast Round 1 (3v6, 4v5), Round 2 (1v4/5, 2v3/6), Finals & title odds
+fantrax-nba playoff-sim                             # Forecast Round 1-3, title odds & Seed #1..#6 sensitivity table
 fantrax-nba playoff-sim --seed-source current       # Simulate bracket using current standings instead of projected final seeds
 fantrax-nba playoff-sim --model-streaming           # Fold manager waiver-streaming lift into 14-day playoff rounds
 fantrax-nba playoff-sim [--seeds "T1,T2,T3,T4,T5,T6"] [--playoff-periods 19,20,21] [--fppg-source blended|recent|season]

@@ -83,6 +83,23 @@ class TeamPlayoffOdds:
 
 
 @dataclass(frozen=True)
+class SeedSensitivityRow:
+    """Simulated playoff outlook for your team when placed in a specific seed (1..6)."""
+
+    target_seed: int
+    is_projected_seed: bool
+    has_bye: bool
+    make_semis_prob: float
+    make_finals_prob: float
+    win_champ_prob: float
+    champ_prob_delta: float  # vs. projected baseline seed (0.0 if outside top 6 baseline)
+    r1_opponent: str  # "BYE" or "#X TeamName"
+    likely_r2_opponent: str
+    likely_finals_opponent: str
+    projected_champion: str
+
+
+@dataclass(frozen=True)
 class PlayoffSimulationResult:
     """Complete 3-round, 6-team playoff bracket forecast with exact analytical odds."""
 
@@ -107,6 +124,7 @@ class PlayoffSimulationResult:
     my_team_odds: TeamPlayoffOdds | None = None
     my_matchup_paths: list[PlayoffMatchupForecast] = field(default_factory=list)
     playoff_injury_notes: list[str] = field(default_factory=list)
+    seed_sensitivity: list[SeedSensitivityRow] = field(default_factory=list)
 
 
 def _matchup_forecast(
@@ -218,6 +236,288 @@ def _resolve_custom_seeds(
             )
         )
     return seeds
+
+
+def _evaluate_bracket(
+    seeds: list[PlayoffSeed],
+    ordered_po_periods: list[MatchupPeriod],
+    proj_by_period_team: dict[int, dict[str, TeamWeekProjection]],
+) -> dict[str, Any]:
+    """Run the exact 3-round, 6-team Top-2-Bye probability tree for any seed ordering."""
+    p_r1, p_r2, p_r3 = ordered_po_periods
+    seed_by_num = {s.seed: s for s in seeds}
+    s1, s2, s3, s4, s5, s6 = (seed_by_num[i] for i in range(1, 7))
+
+    def _proj(period_num: int, seed_obj: PlayoffSeed) -> TeamWeekProjection:
+        return proj_by_period_team[period_num][seed_obj.team_id]
+
+    # --- ROUND 1 (P19 — Quarterfinals): #4 vs #5 (QF1), #3 vs #6 (QF2); #1 & #2 BYE ---
+    qf1 = _matchup_forecast(
+        round_num=1,
+        round_name="Quarterfinals",
+        slot_label="QF1 (4v5)",
+        period=p_r1,
+        team_a=s4,
+        team_b=s5,
+        proj_a=_proj(p_r1.period, s4),
+        proj_b=_proj(p_r1.period, s5),
+        joint_likelihood=1.0,
+    )
+    qf2 = _matchup_forecast(
+        round_num=1,
+        round_name="Quarterfinals",
+        slot_label="QF2 (3v6)",
+        period=p_r1,
+        team_a=s3,
+        team_b=s6,
+        proj_a=_proj(p_r1.period, s3),
+        proj_b=_proj(p_r1.period, s6),
+        joint_likelihood=1.0,
+    )
+
+    p_semis: dict[int, float] = {
+        1: 1.0,
+        2: 1.0,
+        4: qf1.higher_win_prob,
+        5: qf1.lower_win_prob,
+        3: qf2.higher_win_prob,
+        6: qf2.lower_win_prob,
+    }
+
+    # --- ROUND 2 (P20 — Semifinals): #1 vs Winner(4v5) (SF1), #2 vs Winner(3v6) (SF2) ---
+    sf1_vs4 = _matchup_forecast(
+        round_num=2,
+        round_name="Semifinals",
+        slot_label="SF1 (1v4)",
+        period=p_r2,
+        team_a=s1,
+        team_b=s4,
+        proj_a=_proj(p_r2.period, s1),
+        proj_b=_proj(p_r2.period, s4),
+        joint_likelihood=p_semis[4],
+    )
+    sf1_vs5 = _matchup_forecast(
+        round_num=2,
+        round_name="Semifinals",
+        slot_label="SF1 (1v5)",
+        period=p_r2,
+        team_a=s1,
+        team_b=s5,
+        proj_a=_proj(p_r2.period, s1),
+        proj_b=_proj(p_r2.period, s5),
+        joint_likelihood=p_semis[5],
+    )
+    sf2_vs3 = _matchup_forecast(
+        round_num=2,
+        round_name="Semifinals",
+        slot_label="SF2 (2v3)",
+        period=p_r2,
+        team_a=s2,
+        team_b=s3,
+        proj_a=_proj(p_r2.period, s2),
+        proj_b=_proj(p_r2.period, s3),
+        joint_likelihood=p_semis[3],
+    )
+    sf2_vs6 = _matchup_forecast(
+        round_num=2,
+        round_name="Semifinals",
+        slot_label="SF2 (2v6)",
+        period=p_r2,
+        team_a=s2,
+        team_b=s6,
+        proj_a=_proj(p_r2.period, s2),
+        proj_b=_proj(p_r2.period, s6),
+        joint_likelihood=p_semis[6],
+    )
+
+    sf1_proj = sf1_vs4 if qf1.projected_winner.seed == 4 else sf1_vs5
+    sf1_alt = sf1_vs5 if qf1.projected_winner.seed == 4 else sf1_vs4
+    sf2_proj = sf2_vs3 if qf2.projected_winner.seed == 3 else sf2_vs6
+    sf2_alt = sf2_vs6 if qf2.projected_winner.seed == 3 else sf2_vs3
+
+    # Exact Finals probabilities (Top half: {1, 4, 5}, Bottom half: {2, 3, 6})
+    p_finals: dict[int, float] = {
+        1: p_semis[4] * sf1_vs4.higher_win_prob + p_semis[5] * sf1_vs5.higher_win_prob,
+        4: p_semis[4] * sf1_vs4.lower_win_prob,
+        5: p_semis[5] * sf1_vs5.lower_win_prob,
+        2: p_semis[3] * sf2_vs3.higher_win_prob + p_semis[6] * sf2_vs6.higher_win_prob,
+        3: p_semis[3] * sf2_vs3.lower_win_prob,
+        6: p_semis[6] * sf2_vs6.lower_win_prob,
+    }
+
+    # --- ROUND 3 (P21 — Championship): Top-half finalist {1, 4, 5} vs Bottom-half finalist {2, 3, 6} ---
+    p_champ: dict[int, float] = {i: 0.0 for i in range(1, 7)}
+    all_finals: list[PlayoffMatchupForecast] = []
+    finals_map: dict[tuple[int, int], PlayoffMatchupForecast] = {}
+
+    for top_s in (1, 4, 5):
+        for bot_s in (2, 3, 6):
+            joint = p_finals[top_s] * p_finals[bot_s]
+            fm = _matchup_forecast(
+                round_num=3,
+                round_name="Championship",
+                slot_label=f"FINALS ({min(top_s, bot_s)}v{max(top_s, bot_s)})",
+                period=p_r3,
+                team_a=seed_by_num[top_s],
+                team_b=seed_by_num[bot_s],
+                proj_a=_proj(p_r3.period, seed_by_num[top_s]),
+                proj_b=_proj(p_r3.period, seed_by_num[bot_s]),
+                joint_likelihood=joint,
+            )
+            all_finals.append(fm)
+            finals_map[(top_s, bot_s)] = fm
+            p_top_wins = fm.higher_win_prob if fm.higher_seed.seed == top_s else fm.lower_win_prob
+            p_bot_wins = 1.0 - p_top_wins
+            p_champ[top_s] += joint * p_top_wins
+            p_champ[bot_s] += joint * p_bot_wins
+
+    all_finals.sort(key=lambda m: m.joint_likelihood, reverse=True)
+    finals_proj = finals_map[(sf1_proj.projected_winner.seed, sf2_proj.projected_winner.seed)]
+
+    team_odds: list[TeamPlayoffOdds] = []
+    for seed_obj in seeds:
+        s_num = seed_obj.seed
+        per_map = {p.period: _proj(p.period, seed_obj) for p in ordered_po_periods}
+        tot_pts = round(sum(tp.projected_points for tp in per_map.values()), 1)
+        tot_gms = sum(tp.games_started for tp in per_map.values())
+        team_odds.append(
+            TeamPlayoffOdds(
+                seed=seed_obj,
+                make_semis_prob=round(p_semis[s_num], 4),
+                make_finals_prob=round(p_finals[s_num], 4),
+                win_champ_prob=round(p_champ[s_num], 4),
+                period_projections=per_map,
+                total_playoff_points=tot_pts,
+                total_playoff_games=tot_gms,
+                avg_round_points=round(tot_pts / 3.0, 1),
+            )
+        )
+    team_odds.sort(key=lambda o: (-o.win_champ_prob, -o.make_finals_prob, o.seed.seed))
+
+    my_seed = next((s for s in seeds if s.is_my_team), None)
+    my_odds = next((o for o in team_odds if o.seed.is_my_team), None)
+    my_paths: list[PlayoffMatchupForecast] = []
+    if my_seed is not None:
+        ms = my_seed.seed
+        if ms in (4, 5):
+            my_paths.append(qf1)
+            my_paths.append(sf1_vs4 if ms == 4 else sf1_vs5)
+            for opp_s in (2, 3, 6):
+                my_paths.append(finals_map[(ms, opp_s)])
+        elif ms in (3, 6):
+            my_paths.append(qf2)
+            my_paths.append(sf2_vs3 if ms == 3 else sf2_vs6)
+            for opp_s in (1, 4, 5):
+                my_paths.append(finals_map[(opp_s, ms)])
+        elif ms == 1:
+            my_paths.extend([sf1_vs4, sf1_vs5])
+            for opp_s in (2, 3, 6):
+                my_paths.append(finals_map[(1, opp_s)])
+        elif ms == 2:
+            my_paths.extend([sf2_vs3, sf2_vs6])
+            for opp_s in (1, 4, 5):
+                my_paths.append(finals_map[(opp_s, 2)])
+
+    return {
+        "qf1": qf1,
+        "qf2": qf2,
+        "sf1_proj": sf1_proj,
+        "sf1_alt": sf1_alt,
+        "sf2_proj": sf2_proj,
+        "sf2_alt": sf2_alt,
+        "finals_proj": finals_proj,
+        "all_finals": all_finals,
+        "team_odds": team_odds,
+        "p_finals": p_finals,
+        "p_champ": p_champ,
+        "my_seed": my_seed,
+        "my_odds": my_odds,
+        "my_paths": my_paths,
+    }
+
+
+def simulate_seed_sensitivity(
+    *,
+    my_seed_template: PlayoffSeed,
+    base_seeds: list[PlayoffSeed],
+    ordered_po_periods: list[MatchupPeriod],
+    proj_by_period_team: dict[int, dict[str, TeamWeekProjection]],
+) -> list[SeedSensitivityRow]:
+    """Simulate your playoff odds when placed into every seed slot 1..6.
+
+    Preserves the relative order of the other 5 playoff teams (if your team is outside
+    the baseline Top 6, replaces the #6 seed to evaluate each hypothetical slot 1..6).
+    """
+    baseline_seed_num = next((s.seed for s in base_seeds if s.team_id == my_seed_template.team_id), None)
+    others = [s for s in base_seeds if s.team_id != my_seed_template.team_id][:5]
+    if len(others) < 5:
+        return []
+
+    # First evaluate baseline championship odds for delta calculation
+    baseline_champ_prob = 0.0
+    if baseline_seed_num is not None:
+        base_eval = _evaluate_bracket(base_seeds, ordered_po_periods, proj_by_period_team)
+        if base_eval["my_odds"] is not None:
+            baseline_champ_prob = base_eval["my_odds"].win_champ_prob
+
+    rows: list[SeedSensitivityRow] = []
+    for target in range(1, 7):
+        ordered_raw = others[: target - 1] + [my_seed_template] + others[target - 1 :]
+        permuted = [replace(s, seed=idx, has_bye=(idx <= 2)) for idx, s in enumerate(ordered_raw, start=1)]
+        ev = _evaluate_bracket(permuted, ordered_po_periods, proj_by_period_team)
+        my_odds: TeamPlayoffOdds = ev["my_odds"]
+        seed_map = {s.seed: s for s in permuted}
+        p_finals: dict[int, float] = ev["p_finals"]
+
+        # Determine Round 1, most likely Round 2, and most likely Finals opponents from this seed
+        if target == 1:
+            r1_opp = "BYE"
+            r2_w = ev["qf1"].projected_winner
+            r2_opp = f"#{r2_w.seed} {r2_w.team_name}"
+            opp_half = (2, 3, 6)
+        elif target == 2:
+            r1_opp = "BYE"
+            r2_w = ev["qf2"].projected_winner
+            r2_opp = f"#{r2_w.seed} {r2_w.team_name}"
+            opp_half = (1, 4, 5)
+        elif target == 3:
+            r1_opp = f"#6 {seed_map[6].team_name}"
+            r2_opp = f"#2 {seed_map[2].team_name}"
+            opp_half = (1, 4, 5)
+        elif target == 4:
+            r1_opp = f"#5 {seed_map[5].team_name}"
+            r2_opp = f"#1 {seed_map[1].team_name}"
+            opp_half = (2, 3, 6)
+        elif target == 5:
+            r1_opp = f"#4 {seed_map[4].team_name}"
+            r2_opp = f"#1 {seed_map[1].team_name}"
+            opp_half = (2, 3, 6)
+        else:
+            r1_opp = f"#3 {seed_map[3].team_name}"
+            r2_opp = f"#2 {seed_map[2].team_name}"
+            opp_half = (1, 4, 5)
+
+        best_opp_s = max(opp_half, key=lambda s_num: p_finals[s_num])
+        finals_opp = f"#{best_opp_s} {seed_map[best_opp_s].team_name}"
+        champ = ev["finals_proj"].projected_winner
+
+        rows.append(
+            SeedSensitivityRow(
+                target_seed=target,
+                is_projected_seed=(target == baseline_seed_num),
+                has_bye=(target <= 2),
+                make_semis_prob=my_odds.make_semis_prob,
+                make_finals_prob=my_odds.make_finals_prob,
+                win_champ_prob=my_odds.win_champ_prob,
+                champ_prob_delta=round(my_odds.win_champ_prob - baseline_champ_prob, 4),
+                r1_opponent=r1_opp,
+                likely_r2_opponent=r2_opp,
+                likely_finals_opponent=finals_opp,
+                projected_champion=f"#{champ.seed} {champ.team_name}",
+            )
+        )
+
+    return rows
 
 
 def simulate_playoffs(
@@ -357,15 +657,34 @@ def simulate_playoffs(
                 )
             )
 
-    seed_by_num = {s.seed: s for s in seeds}
-    s1, s2, s3, s4, s5, s6 = (seed_by_num[i] for i in range(1, 7))
-
     # Build playoff-window rosters (from today/start through end of P21 so return dates & IR caps resolve accurately)
     sim_start = today or p_r1.start_date
     sim_end = p_r3.game_dates[-1]
+    teams_to_project: list[PlayoffSeed] = list(seeds)
+    my_seed_template = next((s for s in seeds if s.is_my_team), None)
+    if my_seed_template is None:
+        st_me = standings_by_id.get(my_team_id)
+        pr_me = proj_by_id.get(my_team_id)
+        sp_me = stream_profiles.get(my_team_id)
+        cur_rec_me = _format_record(st_me.wins, st_me.losses, st_me.ties) if st_me else "0-0"
+        proj_rec_me = _format_record(pr_me.projected_wins, pr_me.projected_losses, pr_me.projected_ties) if pr_me else cur_rec_me
+        my_seed_template = PlayoffSeed(
+            seed=6,
+            team_id=my_team_id,
+            team_name=rosters[my_team_id].team_name,
+            is_my_team=True,
+            has_bye=False,
+            current_record=cur_rec_me,
+            projected_record=proj_rec_me,
+            projected_points_for=pr_me.projected_points_for if pr_me else (st_me.total_points_for if st_me else 0.0),
+            stream_tier=sp_me.activity_tier if sp_me else "",
+            claims_per_week=sp_me.claims_per_week if sp_me else None,
+        )
+        teams_to_project.append(my_seed_template)
+
     po_rosters: dict[str, list] = {}
     injury_notes: list[str] = []
-    for seed_obj in seeds:
+    for seed_obj in teams_to_project:
         tid = seed_obj.team_id
         r_players, notes = _build_team_sim_roster(
             rosters[tid],
@@ -383,11 +702,11 @@ def simulate_playoffs(
             if "assumed out" in note or "2027-02-" in note or "2027-03-" in note or "2027-04-" in note:
                 injury_notes.append(note)
 
-    # Project every playoff seed across all 3 playoff periods (P19, P20, P21)
-    proj_by_period: dict[int, dict[int, TeamWeekProjection]] = {p.period: {} for p in ordered_po_periods}
+    # Project every playoff team (plus user's team if outside Top 6) across all 3 playoff periods (P19, P20, P21)
+    proj_by_period_team: dict[int, dict[str, TeamWeekProjection]] = {p.period: {} for p in ordered_po_periods}
     for period in ordered_po_periods:
         period_weeks = len(period.game_dates) / 7.0
-        for seed_obj in seeds:
+        for seed_obj in teams_to_project:
             proj = _simulate_team_period(
                 team_id=seed_obj.team_id,
                 team_name=seed_obj.team_name,
@@ -404,181 +723,23 @@ def simulate_playoffs(
                         projected_points=round(proj.projected_points + boost, 1),
                         projected_median_points=round(proj.projected_median_points + boost, 1),
                     )
-            proj_by_period[period.period][seed_obj.seed] = proj
+            proj_by_period_team[period.period][seed_obj.team_id] = proj
 
-    # --- ROUND 1 (P19 — Quarterfinals): #4 vs #5 (QF1), #3 vs #6 (QF2); #1 & #2 BYE ---
-    qf1 = _matchup_forecast(
-        round_num=1,
-        round_name="Quarterfinals",
-        slot_label="QF1 (4v5)",
-        period=p_r1,
-        team_a=s4,
-        team_b=s5,
-        proj_a=proj_by_period[p_r1.period][4],
-        proj_b=proj_by_period[p_r1.period][5],
-        joint_likelihood=1.0,
-    )
-    qf2 = _matchup_forecast(
-        round_num=1,
-        round_name="Quarterfinals",
-        slot_label="QF2 (3v6)",
-        period=p_r1,
-        team_a=s3,
-        team_b=s6,
-        proj_a=proj_by_period[p_r1.period][3],
-        proj_b=proj_by_period[p_r1.period][6],
-        joint_likelihood=1.0,
-    )
-
-    p_semis: dict[int, float] = {
-        1: 1.0,
-        2: 1.0,
-        4: qf1.higher_win_prob,
-        5: qf1.lower_win_prob,
-        3: qf2.higher_win_prob,
-        6: qf2.lower_win_prob,
-    }
-
-    # --- ROUND 2 (P20 — Semifinals): #1 vs Winner(4v5) (SF1), #2 vs Winner(3v6) (SF2) ---
-    sf1_vs4 = _matchup_forecast(
-        round_num=2,
-        round_name="Semifinals",
-        slot_label="SF1 (1v4)",
-        period=p_r2,
-        team_a=s1,
-        team_b=s4,
-        proj_a=proj_by_period[p_r2.period][1],
-        proj_b=proj_by_period[p_r2.period][4],
-        joint_likelihood=p_semis[4],
-    )
-    sf1_vs5 = _matchup_forecast(
-        round_num=2,
-        round_name="Semifinals",
-        slot_label="SF1 (1v5)",
-        period=p_r2,
-        team_a=s1,
-        team_b=s5,
-        proj_a=proj_by_period[p_r2.period][1],
-        proj_b=proj_by_period[p_r2.period][5],
-        joint_likelihood=p_semis[5],
-    )
-    sf2_vs3 = _matchup_forecast(
-        round_num=2,
-        round_name="Semifinals",
-        slot_label="SF2 (2v3)",
-        period=p_r2,
-        team_a=s2,
-        team_b=s3,
-        proj_a=proj_by_period[p_r2.period][2],
-        proj_b=proj_by_period[p_r2.period][3],
-        joint_likelihood=p_semis[3],
-    )
-    sf2_vs6 = _matchup_forecast(
-        round_num=2,
-        round_name="Semifinals",
-        slot_label="SF2 (2v6)",
-        period=p_r2,
-        team_a=s2,
-        team_b=s6,
-        proj_a=proj_by_period[p_r2.period][2],
-        proj_b=proj_by_period[p_r2.period][6],
-        joint_likelihood=p_semis[6],
-    )
-
-    sf1_proj = sf1_vs4 if qf1.projected_winner.seed == 4 else sf1_vs5
-    sf1_alt = sf1_vs5 if qf1.projected_winner.seed == 4 else sf1_vs4
-    sf2_proj = sf2_vs3 if qf2.projected_winner.seed == 3 else sf2_vs6
-    sf2_alt = sf2_vs6 if qf2.projected_winner.seed == 3 else sf2_vs3
-
-    # Exact Finals probabilities (Top half: {1, 4, 5}, Bottom half: {2, 3, 6})
-    p_finals: dict[int, float] = {
-        1: p_semis[4] * sf1_vs4.higher_win_prob + p_semis[5] * sf1_vs5.higher_win_prob,
-        4: p_semis[4] * sf1_vs4.lower_win_prob,
-        5: p_semis[5] * sf1_vs5.lower_win_prob,
-        2: p_semis[3] * sf2_vs3.higher_win_prob + p_semis[6] * sf2_vs6.higher_win_prob,
-        3: p_semis[3] * sf2_vs3.lower_win_prob,
-        6: p_semis[6] * sf2_vs6.lower_win_prob,
-    }
-
-    # --- ROUND 3 (P21 — Championship): Top-half finalist {1, 4, 5} vs Bottom-half finalist {2, 3, 6} ---
-    p_champ: dict[int, float] = {i: 0.0 for i in range(1, 7)}
-    all_finals: list[PlayoffMatchupForecast] = []
-    finals_map: dict[tuple[int, int], PlayoffMatchupForecast] = {}
-
-    for top_s in (1, 4, 5):
-        for bot_s in (2, 3, 6):
-            joint = p_finals[top_s] * p_finals[bot_s]
-            fm = _matchup_forecast(
-                round_num=3,
-                round_name="Championship",
-                slot_label=f"FINALS ({min(top_s, bot_s)}v{max(top_s, bot_s)})",
-                period=p_r3,
-                team_a=seed_by_num[top_s],
-                team_b=seed_by_num[bot_s],
-                proj_a=proj_by_period[p_r3.period][top_s],
-                proj_b=proj_by_period[p_r3.period][bot_s],
-                joint_likelihood=joint,
-            )
-            all_finals.append(fm)
-            finals_map[(top_s, bot_s)] = fm
-            # Exact championship probability contribution
-            p_top_wins = fm.higher_win_prob if fm.higher_seed.seed == top_s else fm.lower_win_prob
-            p_bot_wins = 1.0 - p_top_wins
-            p_champ[top_s] += joint * p_top_wins
-            p_champ[bot_s] += joint * p_bot_wins
-
-    all_finals.sort(key=lambda m: m.joint_likelihood, reverse=True)
-    finals_proj = finals_map[(sf1_proj.projected_winner.seed, sf2_proj.projected_winner.seed)]
-
-    # Build TeamPlayoffOdds sorted by championship probability desc
-    team_odds: list[TeamPlayoffOdds] = []
-    for seed_obj in seeds:
-        s_num = seed_obj.seed
-        per_map = {p.period: proj_by_period[p.period][s_num] for p in ordered_po_periods}
-        tot_pts = round(sum(tp.projected_points for tp in per_map.values()), 1)
-        tot_gms = sum(tp.games_started for tp in per_map.values())
-        team_odds.append(
-            TeamPlayoffOdds(
-                seed=seed_obj,
-                make_semis_prob=round(p_semis[s_num], 4),
-                make_finals_prob=round(p_finals[s_num], 4),
-                win_champ_prob=round(p_champ[s_num], 4),
-                period_projections=per_map,
-                total_playoff_points=tot_pts,
-                total_playoff_games=tot_gms,
-                avg_round_points=round(tot_pts / 3.0, 1),
-            )
-        )
-    team_odds.sort(key=lambda o: (-o.win_champ_prob, -o.make_finals_prob, o.seed.seed))
+    ev = _evaluate_bracket(seeds, ordered_po_periods, proj_by_period_team)
+    team_odds: list[TeamPlayoffOdds] = ev["team_odds"]
+    finals_proj: PlayoffMatchupForecast = ev["finals_proj"]
+    p_champ: dict[int, float] = ev["p_champ"]
 
     odds_fav = team_odds[0]
     proj_champ_seed = finals_proj.projected_winner
     proj_champ_prob = round(p_champ[proj_champ_seed.seed], 4)
 
-    # Identify user's team seed, odds, and specific possible matchup paths
-    my_seed = next((s for s in seeds if s.is_my_team), None)
-    my_odds = next((o for o in team_odds if o.seed.is_my_team), None)
-    my_paths: list[PlayoffMatchupForecast] = []
-    if my_seed is not None:
-        ms = my_seed.seed
-        if ms in (4, 5):
-            my_paths.append(qf1)
-            my_paths.append(sf1_vs4 if ms == 4 else sf1_vs5)
-            for opp_s in (2, 3, 6):
-                my_paths.append(finals_map[(ms, opp_s)])
-        elif ms in (3, 6):
-            my_paths.append(qf2)
-            my_paths.append(sf2_vs3 if ms == 3 else sf2_vs6)
-            for opp_s in (1, 4, 5):
-                my_paths.append(finals_map[(opp_s, ms)])
-        elif ms == 1:
-            my_paths.extend([sf1_vs4, sf1_vs5])
-            for opp_s in (2, 3, 6):
-                my_paths.append(finals_map[(1, opp_s)])
-        elif ms == 2:
-            my_paths.extend([sf2_vs3, sf2_vs6])
-            for opp_s in (1, 4, 5):
-                my_paths.append(finals_map[(opp_s, 2)])
+    seed_sensitivity = simulate_seed_sensitivity(
+        my_seed_template=my_seed_template,
+        base_seeds=seeds,
+        ordered_po_periods=ordered_po_periods,
+        proj_by_period_team=proj_by_period_team,
+    )
 
     return PlayoffSimulationResult(
         my_team_id=my_team_id,
@@ -592,16 +753,17 @@ def simulate_playoffs(
         projected_champion_prob=proj_champ_prob,
         odds_favorite=odds_fav.seed,
         odds_favorite_prob=odds_fav.win_champ_prob,
-        round1_matchups=[qf1, qf2],
-        round2_projected=[sf1_proj, sf2_proj],
-        round2_alternates=[sf1_alt, sf2_alt],
+        round1_matchups=[ev["qf1"], ev["qf2"]],
+        round2_projected=[ev["sf1_proj"], ev["sf2_proj"]],
+        round2_alternates=[ev["sf1_alt"], ev["sf2_alt"]],
         finals_projected=finals_proj,
-        finals_top_pairings=all_finals,
+        finals_top_pairings=ev["all_finals"],
         team_odds=team_odds,
-        my_team_seed=my_seed,
-        my_team_odds=my_odds,
-        my_matchup_paths=my_paths,
+        my_team_seed=ev["my_seed"],
+        my_team_odds=ev["my_odds"],
+        my_matchup_paths=ev["my_paths"],
         playoff_injury_notes=injury_notes,
+        seed_sensitivity=seed_sensitivity,
     )
 
 
@@ -756,6 +918,39 @@ def format_playoff_sim_report(result: PlayoffSimulationResult) -> str:
                 f"You {my_pts:>6.1f} ({my_gms:>2}g) vs {opp_pts:>6.1f} ({opp_gms:>2}g) | "
                 f"Mgn {my_mgn:>+6.1f} (Med {my_med_mgn:>+6.1f}) | Win% {my_prob * 100:>5.1f}%"
             )
+
+    # Section 5: Seeding Sensitivity (How much does your seed 1..6 matter?)
+    if result.seed_sensitivity:
+        lines.extend(
+            [
+                "",
+                f"SEEDING SENSITIVITY — WHAT IF {result.my_team_name} STARTS AT SEED #1..#6?:",
+                (
+                    f"{'Seed':<6} {'Bye':<4} {'Semis%':>7} {'Finals%':>8} {'Champ%':>8} {'vsProj':>8}  "
+                    f"{'R1 Opp':<20} {'Likely R2':<20} {'Likely Finals':<20}"
+                ),
+                "-" * 110,
+            ]
+        )
+        for row in result.seed_sensitivity:
+            mark = "*" if row.is_projected_seed else " "
+            bye = "YES" if row.has_bye else "no"
+            delta_str = "  base" if row.is_projected_seed else f"{row.champ_prob_delta * 100:>+6.1f}%"
+            lines.append(
+                f"#{row.target_seed}{mark:<4} {bye:<4} {row.make_semis_prob * 100:>6.1f}% "
+                f"{row.make_finals_prob * 100:>7.1f}% {row.win_champ_prob * 100:>7.1f}% {delta_str:>8}  "
+                f"{row.r1_opponent[:20]:<20} {row.likely_r2_opponent[:20]:<20} {row.likely_finals_opponent[:20]:<20}"
+            )
+        best_row = max(result.seed_sensitivity, key=lambda r: r.win_champ_prob)
+        worst_row = min(result.seed_sensitivity, key=lambda r: r.win_champ_prob)
+        bye_avg = 0.5 * (result.seed_sensitivity[0].win_champ_prob + result.seed_sensitivity[1].win_champ_prob)
+        no_bye_avg = sum(r.win_champ_prob for r in result.seed_sensitivity[2:]) / 4.0
+        lines.append(
+            f"  Takeaway: Best seed is #{best_row.target_seed} ({best_row.win_champ_prob * 100:.1f}% title) vs. "
+            f"worst #{worst_row.target_seed} ({worst_row.win_champ_prob * 100:.1f}%) | "
+            f"Top-2 Bye avg: {bye_avg * 100:.1f}% vs. Seeds #3-#6 avg: {no_bye_avg * 100:.1f}% "
+            f"({(bye_avg - no_bye_avg) * 100:+.1f} pp lift)."
+        )
 
     if result.playoff_injury_notes:
         lines.append("")
