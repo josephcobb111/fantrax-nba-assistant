@@ -348,3 +348,108 @@ def test_stream_finder_zero_usable_claims_blocks_chain_and_auto_drops_out_stream
     assert res.dropped_player_name == "Injured Streamer"
     assert res.dropped_player_marginal_pts == 0.0
     assert any("0 usable streaming claims remaining" in w for w in res.drop_warnings)
+
+
+def test_extract_locked_teams_from_scoreboard_checks_state_and_tipoff_time():
+    from datetime import datetime, timezone
+
+    from fantrax_nba_assistant.nba_stats import NBAStatsClient
+
+    payload = {
+        "events": [
+            {
+                "date": "2026-12-31T01:00Z",
+                "status": {"type": {"state": "in"}},
+                "competitions": [{"competitors": [{"team": {"abbreviation": "CHI"}}, {"team": {"abbreviation": "BOS"}}]}],
+            },
+            {
+                # Still 'pre' in ESPN feed, but tipoff already passed relative to 02:05Z -> LOCKED
+                "date": "2026-12-31T02:00Z",
+                "status": {"type": {"state": "pre"}},
+                "competitions": [{"competitors": [{"team": {"abbreviation": "UTAH"}}, {"team": {"abbreviation": "NY"}}]}],
+            },
+            {
+                # Future tipoff at 03:00Z -> UNLOCKED
+                "date": "2026-12-31T03:00Z",
+                "status": {"type": {"state": "pre"}},
+                "competitions": [{"competitors": [{"team": {"abbreviation": "GS"}}, {"team": {"abbreviation": "HOU"}}]}],
+            },
+        ]
+    }
+
+    locked = NBAStatsClient.extract_locked_teams_from_scoreboard(
+        payload,
+        now_utc=datetime(2026, 12, 31, 2, 5, tzinfo=timezone.utc),
+    )
+    assert locked == {"CHI", "BOS", "UTA", "NYK"}
+    assert "GSW" not in locked and "HOU" not in locked
+
+
+def test_stream_finder_tipoff_lock_preserves_locked_drop_points_and_blocks_locked_adds():
+    """Dropping Tre Jones after CHI already tipped off tonight keeps Wed's pts and only loses Sat's game."""
+    my_roster = TeamRoster(
+        team_id="me",
+        team_name="Late Night Squad",
+        period=11,
+        entries=[
+            RosterEntry("p1", "Core Star", "T9", "F", ("F",), RosterStatus.ACTIVE),
+            RosterEntry("p2", "Tre Jones", "CHI", "G", ("G",), RosterStatus.ACTIVE),
+        ],
+    )
+    stats = {
+        "core star": PlayerStats("Core Star", "T9", 14, season_games_played=20, season_fppg=42.0, recent_fppg=42.0),
+        "tre jones": PlayerStats("Tre Jones", "CHI", 14, season_games_played=20, season_fppg=28.0, recent_fppg=28.0),
+        "alex caruso": PlayerStats("Alex Caruso", "OKC", 14, season_games_played=20, season_fppg=27.0, recent_fppg=27.0),
+        "locked nyk": PlayerStats("Locked NYK", "NYK", 14, season_games_played=20, season_fppg=30.0, recent_fppg=30.0),
+    }
+    window = [date(2026, 12, 30), date(2026, 12, 31), date(2027, 1, 2)]
+    schedule = {
+        date(2026, 12, 30): {"CHI", "NYK", "HOU"},  # CHI & NYK locked; HOU still open
+        date(2026, 12, 31): {"OKC", "NYK"},
+        date(2027, 1, 2): {"CHI", "OKC"},
+    }
+
+    res = find_streaming_targets(
+        my_roster=my_roster,
+        all_rosters={"me": my_roster},
+        stats_by_name=stats,
+        injuries_by_name={},
+        schedule_by_date=schedule,
+        window_days=window,
+        active_limits={"G": 2, "F": 2},
+        player_positions_by_name={"alex caruso": ("G",), "locked nyk": ("G",)},
+        drop_query="Tre Jones",
+        max_adds=1,
+        locked_teams_by_date={date(2026, 12, 30): {"CHI", "NYK"}},
+    )
+
+    # Tre Jones only loses Sat 1/2 (28.0 pts), NOT tonight's already-locked Wed 12/30 game!
+    assert res.dropped_player_marginal_pts == 28.0
+    # Alex Caruso gets Thu + Sat = 54.0 -> net +26.0 (not -2.0!)
+    caruso = next(c for c in res.candidates if c.name == "Alex Caruso")
+    assert caruso.usable_games == 2
+    assert caruso.net_fpts_added == 26.0
+    # Locked NYK cannot be added for tonight's Wed game -> only 1 game (Thu 12/31), net +2.0
+    locked_nyk = next(c for c in res.candidates if c.name == "Locked NYK")
+    assert locked_nyk.usable_games == 1
+    assert locked_nyk.net_fpts_added == 2.0
+    assert "Tipoff lock" in res.locked_games_note
+
+    # When ALL games today are locked, Wed 12/30 is skipped completely
+    res_all_locked = find_streaming_targets(
+        my_roster=my_roster,
+        all_rosters={"me": my_roster},
+        stats_by_name=stats,
+        injuries_by_name={},
+        schedule_by_date=schedule,
+        window_days=window,
+        window_label="P11: Dec 30-Jan 2",
+        active_limits={"G": 2, "F": 2},
+        player_positions_by_name={"alex caruso": ("G",), "locked nyk": ("G",)},
+        drop_query="Tre Jones",
+        max_adds=1,
+        locked_teams_by_date={date(2026, 12, 30): {"CHI", "NYK", "HOU"}},
+    )
+    assert res_all_locked.start_date == date(2026, 12, 31)
+    assert res_all_locked.window_label == "P11: Dec 31-Jan 2"
+    assert "Skipped Wed 12/30" in res_all_locked.locked_games_note

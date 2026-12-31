@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, timedelta
 from statistics import median
 
@@ -103,6 +103,7 @@ class StreamFinderResult:
     usable_claims: int | None = None
     pending_claim_details: list[str] = field(default_factory=list)
     effective_max_adds: int = 0
+    locked_games_note: str = ""
 
 
 def _resolve_fppg_and_median(
@@ -204,7 +205,7 @@ def _build_streaming_chain(
         used: list[bool] = []
         for idx, day in enumerate(window_days):
             teams_today = schedule_by_date.get(day, set())
-            if cand.nba_team not in teams_today:
+            if cand.nba_team not in teams_today or not cand.is_available_on(day):
                 gains.append(0.0)
                 used.append(False)
                 continue
@@ -459,6 +460,7 @@ def find_streaming_targets(
     pending_claim_details: list[str] | None = None,
     pending_claim_names: list[str] | None = None,
     pending_drop_names: list[str] | None = None,
+    locked_teams_by_date: dict[date, set[str]] | None = None,
 ) -> StreamFinderResult:
     """Identify optimal waiver-wire streamers for your exact open active slots in `window_days`."""
     if not window_days:
@@ -466,9 +468,46 @@ def find_streaming_targets(
 
     limits = dict(active_limits or _DEFAULT_ACTIVE_LIMITS)
     slots = _expand_slots(limits)
+
+    # Tipoff-aware lock handling: skip today entirely if every scheduled game today has already tipped off
+    active_window = list(window_days)
+    locked_map = locked_teams_by_date or {}
+    locked_games_note = ""
+    if len(active_window) > 1 and active_window[0] in locked_map:
+        first_d = active_window[0]
+        locked_first = locked_map.get(first_d) or set()
+        sched_first = schedule_by_date.get(first_d, set())
+        if locked_first:
+            unlocked_first = sorted(sched_first - locked_first)
+            if not unlocked_first:
+                active_window = active_window[1:]
+                locked_games_note = (
+                    f"Skipped {first_d.strftime('%a')} {first_d.month}/{first_d.day} "
+                    f"(all {len(sched_first)} scheduled teams already tipped off)"
+                )
+            else:
+                locked_games_note = (
+                    f"Tipoff lock ({first_d.strftime('%a')} {first_d.month}/{first_d.day}): "
+                    f"{len(locked_first & sched_first)} teams locked; still open today: {', '.join(unlocked_first)}"
+                )
+
+    window_days = active_window
     start_d = window_days[0]
     end_d = window_days[-1]
-    label = window_label or f"{start_d.strftime('%b')} {start_d.day}-{end_d.strftime('%b')} {end_d.day}"
+    if window_label and locked_games_note.startswith("Skipped ") and ":" in window_label:
+        prefix = window_label.split(":", 1)[0]
+        label = f"{prefix}: {start_d.strftime('%b')} {start_d.day}-{end_d.strftime('%b')} {end_d.day}"
+    else:
+        label = window_label or f"{start_d.strftime('%b')} {start_d.day}-{end_d.strftime('%b')} {end_d.day}"
+
+    locked_start_teams = locked_map.get(start_d) or set()
+    tomorrow_d = start_d + timedelta(days=1)
+
+    def _apply_drop(roster_list: list[SimPlayer], victim: SimPlayer) -> list[SimPlayer]:
+        """Drop `victim`, preserving today's game if their NBA team already tipped off today."""
+        if victim.nba_team in locked_start_teams:
+            return [replace(p, dropped_on=tomorrow_d) if p.name == victim.name else p for p in roster_list]
+        return [p for p in roster_list if p.name != victim.name]
 
     # Build current roster simulation objects (respecting injuries & return dates)
     my_sim_players: list[SimPlayer] = []
@@ -631,9 +670,11 @@ def find_streaming_targets(
         resolved_key = resolve_player_name(dq, stats_by_name, {my_roster.team_id: my_roster})
         matched = next((p for p in working_drop_roster if normalize_player_name(p.name) == resolved_key), None)
         if matched is not None and matched not in dropped_sim_players:
-            next_roster = [p for p in working_drop_roster if p.name != matched.name]
+            next_roster = _apply_drop(working_drop_roster, matched)
             pts_after, _, _ = _simulate_window_totals(next_roster, window_days, schedule_by_date, slots)
             marg = round(working_pts - pts_after, 1)
+            if abs(marg) < 0.05:
+                marg = 0.0
             dropped_sim_players.append(matched)
             dropped_records.append((matched.name, matched.fppg, marg))
             working_drop_roster = next_roster
@@ -660,7 +701,7 @@ def find_streaming_targets(
     while len(dropped_sim_players) < requested_slots and droppable_pool:
         best_drop: tuple[float, float, SimPlayer] | None = None
         for cand_drop in droppable_pool:
-            without_c = [p for p in working_drop_roster if p.name != cand_drop.name]
+            without_c = _apply_drop(working_drop_roster, cand_drop)
             pts_without, _, _ = _simulate_window_totals(without_c, window_days, schedule_by_date, slots)
             marg = working_pts - pts_without
             key_tuple = (marg, long_term_fppg_by_name.get(cand_drop.name, cand_drop.fppg))
@@ -670,8 +711,11 @@ def find_streaming_targets(
             break
         chosen_marg, _, chosen_p = best_drop
         dropped_sim_players.append(chosen_p)
-        dropped_records.append((chosen_p.name, chosen_p.fppg, round(chosen_marg, 1)))
-        working_drop_roster = [p for p in working_drop_roster if p.name != chosen_p.name]
+        chosen_marg_rounded = round(chosen_marg, 1)
+        if abs(chosen_marg_rounded) < 0.05:
+            chosen_marg_rounded = 0.0
+        dropped_records.append((chosen_p.name, chosen_p.fppg, chosen_marg_rounded))
+        working_drop_roster = _apply_drop(working_drop_roster, chosen_p)
         working_pts -= chosen_marg
         droppable_pool = [p for p in droppable_pool if p.name != chosen_p.name]
 
@@ -715,7 +759,9 @@ def find_streaming_targets(
             effective_slots = usable_claims
             dropped_sim_players = dropped_sim_players[:effective_slots]
             dropped_records = dropped_records[:effective_slots]
-            working_drop_roster = [p for p in my_sim_players if p not in dropped_sim_players]
+            working_drop_roster = list(my_sim_players)
+            for dp_keep in dropped_sim_players:
+                working_drop_roster = _apply_drop(working_drop_roster, dp_keep)
             working_pts, _, _ = _simulate_window_totals(working_drop_roster, window_days, schedule_by_date, slots)
     else:
         resolved_max_adds = max_adds if max_adds is not None else default_adds
@@ -734,8 +780,10 @@ def find_streaming_targets(
     total_dropped_marginal = round(baseline_mean - working_pts, 1)
 
     # Single-add table compares 1-for-1 (dropping the first/weakest safe drop, or open spot if none droppable)
-    base_without_first_drop = [p for p in my_sim_players if dropped_player is None or p.name != dropped_player.name]
+    base_without_first_drop = _apply_drop(my_sim_players, dropped_player) if dropped_player is not None else list(my_sim_players)
     base_without_all_drops = working_drop_roster
+    first_drop_locked_today = dropped_player is not None and dropped_player.nba_team in locked_start_teams
+    all_drops_locked_today = bool(dropped_sim_players) and all(p.nba_team in locked_start_teams for p in dropped_sim_players)
 
     pos_filter_upper = position_filter.strip().upper()
     pending_claim_keys = {normalize_player_name(n) for n in (pending_claim_names or []) if n.strip()}
@@ -767,7 +815,12 @@ def find_streaming_targets(
             continue
 
         nba_team = stats.nba_team
-        g_dates = [d for d in window_days if nba_team in schedule_by_date.get(d, set())]
+        # Cannot add a player for today if their team already tipped off, or if the dropped player is locked today
+        single_avail_from = tomorrow_d if (nba_team in locked_start_teams or first_drop_locked_today) else None
+        chain_avail_from = tomorrow_d if (nba_team in locked_start_teams or all_drops_locked_today) else None
+        g_dates = [
+            d for d in window_days if nba_team in schedule_by_date.get(d, set()) and (single_avail_from is None or d >= single_avail_from)
+        ]
         if not g_dates:
             continue
 
@@ -780,8 +833,9 @@ def find_streaming_targets(
             eligible_positions=elig,
             fppg=fppg,
             median_fppg=med_fppg,
+            available_from=single_avail_from,
         )
-        waiver_sim_pool.append(w_sim)
+        waiver_sim_pool.append(replace(w_sim, available_from=chain_avail_from))
 
         new_mean, new_med, usable = _simulate_window_totals(
             base_without_first_drop + [w_sim],
@@ -865,6 +919,7 @@ def find_streaming_targets(
         usable_claims=usable_claims,
         pending_claim_details=list(pending_claim_details or []),
         effective_max_adds=resolved_max_adds,
+        locked_games_note=locked_games_note,
     )
 
 
@@ -899,6 +954,8 @@ def format_stream_finder_report(result: StreamFinderResult) -> str:
         f"Open active slot-days: {result.total_open_slot_days}",
         cutline_note,
     ]
+    if result.locked_games_note:
+        lines.append(result.locked_games_note)
     if result.claims_remaining is not None and result.usable_claims is not None:
         budget_parts = [f"{result.claims_remaining} remaining (week)"]
         if result.pending_claims_count > 0:

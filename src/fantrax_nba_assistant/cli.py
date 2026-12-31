@@ -1254,6 +1254,15 @@ def cmd_stream_finder(
     injuries = injuries_client.get_nba_injuries()
     schedule_by_date = nba_stats.get_season_schedule_by_date(start_date=window_days[0], end_date=window_days[-1])
 
+    locked_teams_by_date: dict[date, set[str]] = {}
+    if today in window_days:
+        try:
+            locked_today = nba_stats.get_locked_teams_for_date(today)
+            if isinstance(locked_today, set) and locked_today:
+                locked_teams_by_date[today] = locked_today
+        except Exception as exc:  # noqa: BLE001
+            print(f"Note: skipping tipoff lock check for today ({exc})", file=sys.stderr)
+
     result = find_streaming_targets(
         my_roster=all_rosters[my_team_id],
         all_rosters=all_rosters,
@@ -1278,6 +1287,7 @@ def cmd_stream_finder(
         pending_claim_details=pending_details or None,
         pending_claim_names=pending_claim_names or None,
         pending_drop_names=pending_drop_names or None,
+        locked_teams_by_date=locked_teams_by_date or None,
     )
     print(format_stream_finder_report(result))
     return 0

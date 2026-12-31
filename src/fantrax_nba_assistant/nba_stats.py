@@ -6,7 +6,7 @@ import os
 import sys
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -632,6 +632,63 @@ class NBAStatsClient:
                 counts[team_abbrev] += 1
 
         return dict(counts)
+
+    def get_locked_teams_for_date(
+        self,
+        target_date: date | None = None,
+        now_utc: datetime | None = None,
+    ) -> set[str]:
+        """Return canonical NBA team abbreviations whose game on `target_date` has already tipped off or finished."""
+        day = target_date or date.today()
+        day_str = day.strftime("%Y%m%d")
+        resp = self.session.get(
+            ESPN_SCOREBOARD_URL,
+            params={"dates": day_str},
+            timeout=self.timeout,
+        )
+        resp.raise_for_status()
+        return self.extract_locked_teams_from_scoreboard(resp.json(), now_utc=now_utc)
+
+    @staticmethod
+    def extract_locked_teams_from_scoreboard(
+        payload: dict[str, Any],
+        now_utc: datetime | None = None,
+    ) -> set[str]:
+        """Extract NBA teams whose game has started/finished (`state` in {'in','post'} or tipoff <= `now_utc`)."""
+        ref_utc = now_utc or datetime.now(timezone.utc)
+        if ref_utc.tzinfo is None:
+            ref_utc = ref_utc.replace(tzinfo=timezone.utc)
+
+        locked: set[str] = set()
+        for event in payload.get("events") or []:
+            if not isinstance(event, dict):
+                continue
+            status_type = ((event.get("status") or {}).get("type") or {}) if isinstance(event.get("status"), dict) else {}
+            state = str(status_type.get("state") or "").strip().lower()
+            is_locked = state in {"in", "post"}
+
+            if not is_locked:
+                raw_date = str(event.get("date") or "").strip()
+                if raw_date:
+                    try:
+                        tip_dt = datetime.fromisoformat(raw_date.replace("Z", "+00:00"))
+                        if tip_dt.tzinfo is None:
+                            tip_dt = tip_dt.replace(tzinfo=timezone.utc)
+                        if tip_dt <= ref_utc:
+                            is_locked = True
+                    except ValueError:
+                        pass
+
+            if not is_locked:
+                continue
+
+            for comp in event.get("competitions") or []:
+                for competitor in comp.get("competitors") or []:
+                    abbrev = (competitor.get("team") or {}).get("abbreviation")
+                    normalized = normalize_team_abbrev(abbrev)
+                    if normalized:
+                        locked.add(normalized)
+        return locked
 
     @staticmethod
     def extract_teams_from_scoreboard(payload: dict[str, Any]) -> list[str]:
