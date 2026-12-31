@@ -97,6 +97,12 @@ class StreamFinderResult:
     chain_steps: list[StreamChainStep] = field(default_factory=list)
     chain_total_net_fpts: float = 0.0
     chain_total_usable_games: int = 0
+    claims_remaining: int | None = None
+    pending_claims_count: int = 0
+    reserved_claims: int = 0
+    usable_claims: int | None = None
+    pending_claim_details: list[str] = field(default_factory=list)
+    effective_max_adds: int = 0
 
 
 def _resolve_fppg_and_median(
@@ -447,6 +453,12 @@ def find_streaming_targets(
     min_games: int = 5,
     top: int = 15,
     include_dtd: bool = False,
+    claims_remaining: int | None = None,
+    pending_claims_count: int = 0,
+    reserve_claims: int = 0,
+    pending_claim_details: list[str] | None = None,
+    pending_claim_names: list[str] | None = None,
+    pending_drop_names: list[str] | None = None,
 ) -> StreamFinderResult:
     """Identify optimal waiver-wire streamers for your exact open active slots in `window_days`."""
     if not window_days:
@@ -507,6 +519,20 @@ def find_streaming_targets(
                         is_ir=False,
                         is_out=False,
                         available_from=max(ret_date, start_d),
+                    )
+                )
+            else:
+                # Keep non-IR Out players with is_out=True so injured streamers (<= cutline) can be auto-dropped
+                my_sim_players.append(
+                    SimPlayer(
+                        name=entry.name,
+                        nba_team=nba_team,
+                        primary_pos=primary,
+                        eligible_positions=eligible,
+                        fppg=fppg,
+                        median_fppg=med_fppg,
+                        is_ir=False,
+                        is_out=True,
                     )
                 )
             continue
@@ -659,7 +685,50 @@ def find_streaming_targets(
             "Use --max-drop-fppg or --drop to override."
         )
 
-    resolved_max_adds = max_adds if max_adds is not None else (2 * max(1, effective_slots))
+    # Weekly claim-budget constraint (Claims Remaining - Pending Transactions - Manual Reserve)
+    pending_cnt = max(0, int(pending_claims_count))
+    reserve_cnt = max(0, int(reserve_claims))
+    reserved_total = pending_cnt + reserve_cnt
+    usable_claims: int | None = None
+    if claims_remaining is not None:
+        usable_claims = max(0, int(claims_remaining) - reserved_total)
+
+    # Default adds: 2 per streaming slot, capped by usable weekly claims when known
+    default_adds = 2 * max(1, effective_slots)
+    if usable_claims is not None:
+        if max_adds is not None and max_adds > usable_claims:
+            drop_warnings.append(
+                f"Requested {max_adds} add(s), capped to {usable_claims} usable weekly claim(s) "
+                f"({claims_remaining} remaining - {reserved_total} pending/reserved)."
+            )
+        resolved_max_adds = min(max_adds if max_adds is not None else default_adds, usable_claims)
+        if usable_claims == 0:
+            drop_warnings.append(
+                f"0 usable streaming claims remaining this week ({claims_remaining} remaining - "
+                f"{reserved_total} pending/reserved); showing candidates for reference only."
+            )
+        elif effective_slots > usable_claims:
+            drop_warnings.append(
+                f"Reduced active streaming spots from {effective_slots} to {usable_claims} "
+                f"to stay within your {usable_claims} usable weekly claim(s)."
+            )
+            effective_slots = usable_claims
+            dropped_sim_players = dropped_sim_players[:effective_slots]
+            dropped_records = dropped_records[:effective_slots]
+            working_drop_roster = [p for p in my_sim_players if p not in dropped_sim_players]
+            working_pts, _, _ = _simulate_window_totals(working_drop_roster, window_days, schedule_by_date, slots)
+    else:
+        resolved_max_adds = max_adds if max_adds is not None else default_adds
+
+    # Warn if a recommended streaming drop is also the drop target of a pending waiver claim
+    pending_drop_keys = {normalize_player_name(n) for n in (pending_drop_names or []) if n.strip()}
+    for d_name, _, _ in dropped_records:
+        if normalize_player_name(d_name) in pending_drop_keys:
+            drop_warnings.append(
+                f"{d_name} is the drop target on a pending waiver claim — if you drop them to stream now, "
+                "update your pending claim's drop target to the newly streamed player."
+            )
+
     dropped_player = dropped_sim_players[0] if dropped_sim_players else None
     dropped_marginal = dropped_records[0][2] if dropped_records else 0.0
     total_dropped_marginal = round(baseline_mean - working_pts, 1)
@@ -669,12 +738,13 @@ def find_streaming_targets(
     base_without_all_drops = working_drop_roster
 
     pos_filter_upper = position_filter.strip().upper()
+    pending_claim_keys = {normalize_player_name(n) for n in (pending_claim_names or []) if n.strip()}
 
     # Evaluate every healthy unrostered NBA player with games in the window
     waiver_sim_pool: list[SimPlayer] = []
     candidates: list[StreamCandidate] = []
     for name_key, stats in stats_by_name.items():
-        if name_key in rostered_keys:
+        if name_key in rostered_keys or name_key in pending_claim_keys:
             continue
         season_gp = stats.season_games_played if stats.season_games_played is not None else stats.games_played
         if season_gp < min_games:
@@ -750,8 +820,8 @@ def find_streaming_targets(
 
     candidates.sort(key=lambda c: (c.net_fpts_added, c.usable_games, c.fppg), reverse=True)
 
-    # Optimal multi-slot / multi-add streaming chain across the window (only when >= 1 safe streaming spot exists)
-    if effective_slots > 0:
+    # Optimal multi-slot / multi-add streaming chain across the window (only when >= 1 safe spot and >= 1 add)
+    if effective_slots > 0 and resolved_max_adds > 0:
         chain_steps, chain_net, chain_usable = _build_multi_slot_streaming_plan(
             base_without_drops=base_without_all_drops,
             baseline_points=baseline_mean,
@@ -789,6 +859,12 @@ def find_streaming_targets(
         chain_steps=chain_steps,
         chain_total_net_fpts=chain_net,
         chain_total_usable_games=chain_usable,
+        claims_remaining=claims_remaining,
+        pending_claims_count=pending_cnt,
+        reserved_claims=reserve_cnt,
+        usable_claims=usable_claims,
+        pending_claim_details=list(pending_claim_details or []),
+        effective_max_adds=resolved_max_adds,
     )
 
 
@@ -822,8 +898,24 @@ def format_stream_finder_report(result: StreamFinderResult) -> str:
         f"Projection model: {result.fppg_source} FP/G | Baseline window output: {result.baseline_points:.1f} FPTS | "
         f"Open active slot-days: {result.total_open_slot_days}",
         cutline_note,
-        drop_note,
     ]
+    if result.claims_remaining is not None and result.usable_claims is not None:
+        budget_parts = [f"{result.claims_remaining} remaining (week)"]
+        if result.pending_claims_count > 0:
+            pend_detail = f" ({'; '.join(result.pending_claim_details)})" if result.pending_claim_details else ""
+            budget_parts.append(f"- {result.pending_claims_count} pending{pend_detail}")
+        if result.reserved_claims > 0:
+            budget_parts.append(f"- {result.reserved_claims} reserved")
+        lines.append(
+            f"Weekly claim budget: {' '.join(budget_parts)} = "
+            f"{result.usable_claims} usable streaming add{'s' if result.usable_claims != 1 else ''}"
+        )
+    elif result.pending_claims_count > 0 or result.reserved_claims > 0:
+        pend_detail = f" ({'; '.join(result.pending_claim_details)})" if result.pending_claim_details else ""
+        lines.append(
+            f"Pending/reserved claims: {result.pending_claims_count} pending{pend_detail}, " f"{result.reserved_claims} manual reserve"
+        )
+    lines.append(drop_note)
     for warn in result.drop_warnings:
         lines.append(f"  [!] {warn}")
     lines.extend(["", "OPEN ACTIVE SLOTS BY DAY:"])

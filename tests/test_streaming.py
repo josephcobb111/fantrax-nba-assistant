@@ -202,3 +202,149 @@ def test_stream_finder_protects_keepers_above_waiver_cutline():
     report = format_stream_finder_report(res)
     assert "Waiver-wire drop guard: <= 26.0 blended FP/G" in report
     assert "Protected keepers" in report or "protected keepers" in report
+
+
+def test_parse_fxpa_claim_budget_dedupes_conditional_backup_claims():
+    from fantrax_nba_assistant.fantrax import parse_fxpa_claim_budget
+
+    roster_resp = {
+        "miscData": {
+            "transactionInfo": {
+                "info": [
+                    {"name": "Claims Remaining (Week)", "description": "Number of Claims Remaining in week", "value": 2},
+                ]
+            }
+        }
+    }
+    pending_resp = {
+        "tables": [
+            {
+                "claimTypeShort": "WW Claims",
+                "claimType": "WAIVER_WIRE",
+                "txSets": [
+                    {
+                        "txSetId": "tx1",
+                        "group": 1,
+                        "dateSubmittedShort": "Dec 30, 8:32 PM",
+                        "dropOrMoveScorerId": "p_drop",
+                        "claimScorer": {"name": "Jalen Smith"},
+                        "dropOrMoveScorer": {"name": "Khaman Maluach", "scorerId": "p_drop"},
+                    },
+                    # Backup claim dropping the SAME player -> still only reserves 1 claim slot!
+                    {
+                        "txSetId": "tx2",
+                        "group": 1,
+                        "dateSubmittedShort": "Dec 30, 8:33 PM",
+                        "dropOrMoveScorerId": "p_drop",
+                        "claimScorer": {"name": "Nic Claxton"},
+                        "dropOrMoveScorer": {"name": "Khaman Maluach", "scorerId": "p_drop"},
+                    },
+                ],
+            }
+        ]
+    }
+
+    parsed = parse_fxpa_claim_budget(roster_resp, pending_resp)
+    assert parsed["claims_remaining"] == 2
+    assert parsed["pending_claim_slots"] == 1
+    assert parsed["pending_claim_names"] == ["Jalen Smith", "Nic Claxton"]
+    assert parsed["pending_drop_names"] == ["Khaman Maluach"]
+
+
+def test_stream_finder_enforces_weekly_claim_budget_and_pending_claims():
+    """2 claims remaining - 1 pending (Jalen Smith dropping Maluach) = max 1 streaming add, excluding Jalen Smith."""
+    my_roster = TeamRoster(
+        team_id="me",
+        team_name="Budget Squad",
+        period=11,
+        entries=[
+            RosterEntry("p1", "Core Star", "T9", "G", ("G",), RosterStatus.ACTIVE),
+            RosterEntry("p2", "Khaman Maluach", "T1", "C", ("C",), RosterStatus.RESERVE),
+        ],
+    )
+    stats = {
+        "core star": PlayerStats("Core Star", "T9", 14, season_games_played=20, season_fppg=42.0, recent_fppg=42.0),
+        "khaman maluach": PlayerStats("Khaman Maluach", "T1", 14, season_games_played=20, season_fppg=22.0, recent_fppg=22.0),
+        "jalen smith": PlayerStats("Jalen Smith", "T2", 14, season_games_played=20, season_fppg=33.0, recent_fppg=33.0),
+        "streamer a": PlayerStats("Streamer A", "T2", 14, season_games_played=20, season_fppg=27.0, recent_fppg=27.0),
+        "streamer b": PlayerStats("Streamer B", "T3", 14, season_games_played=20, season_fppg=28.0, recent_fppg=28.0),
+    }
+    window = [date(2026, 12, 31), date(2027, 1, 2)]
+    schedule = {
+        date(2026, 12, 31): {"T2"},
+        date(2027, 1, 2): {"T3"},
+    }
+
+    res = find_streaming_targets(
+        my_roster=my_roster,
+        all_rosters={"me": my_roster},
+        stats_by_name=stats,
+        injuries_by_name={},
+        schedule_by_date=schedule,
+        window_days=window,
+        active_limits={"G": 2, "C": 2},
+        player_positions_by_name={"jalen smith": ("C",), "streamer a": ("C",), "streamer b": ("C",)},
+        claims_remaining=2,
+        pending_claims_count=1,
+        pending_claim_details=["Jalen Smith (drop Khaman Maluach)"],
+        pending_claim_names=["Jalen Smith"],
+        pending_drop_names=["Khaman Maluach"],
+    )
+
+    assert res.usable_claims == 1
+    assert res.effective_max_adds == 1
+    # Capped to 1 add (cannot chain Streamer A + Streamer B into 2 adds!)
+    assert len(res.chain_steps) == 1
+    assert res.chain_steps[0].player_name == "Streamer B"
+    # Jalen Smith excluded because he is already a pending claim
+    assert all(c.name != "Jalen Smith" for c in res.candidates)
+    # Warns that Khaman Maluach is the drop target on the pending claim
+    assert any("drop target on a pending waiver claim" in w for w in res.drop_warnings)
+
+    report = format_stream_finder_report(res)
+    assert "Weekly claim budget: 2 remaining (week) - 1 pending (Jalen Smith (drop Khaman Maluach)) = 1 usable streaming add" in report
+    assert "OPTIMAL 1-SLOT STREAMING CHAIN (1 add," in report
+
+
+def test_stream_finder_zero_usable_claims_blocks_chain_and_auto_drops_out_streamer():
+    """Verify 0 usable claims disables chain and non-IR Out streamers below cutline are eligible drops."""
+    from fantrax_nba_assistant.models import InjuryReport
+
+    my_roster = TeamRoster(
+        team_id="me",
+        team_name="Zero Claims",
+        period=11,
+        entries=[
+            RosterEntry("p1", "Core Star", "T9", "G", ("G",), RosterStatus.ACTIVE),
+            RosterEntry("p2", "Injured Streamer", "T1", "C", ("C",), RosterStatus.ACTIVE),
+            RosterEntry("p3", "Healthy Bench", "T1", "C", ("C",), RosterStatus.RESERVE),
+        ],
+    )
+    stats = {
+        "core star": PlayerStats("Core Star", "T9", 14, season_games_played=20, season_fppg=42.0, recent_fppg=42.0),
+        "injured streamer": PlayerStats("Injured Streamer", "T1", 14, season_games_played=20, season_fppg=26.0, recent_fppg=26.0),
+        "healthy bench": PlayerStats("Healthy Bench", "T1", 14, season_games_played=20, season_fppg=23.0, recent_fppg=23.0),
+        "waiver opt": PlayerStats("Waiver Opt", "T2", 14, season_games_played=20, season_fppg=28.0, recent_fppg=28.0),
+    }
+    injuries = {"injured streamer": InjuryReport("Injured Streamer", "T1", "Out", "Ankle")}
+    window = [date(2026, 12, 31), date(2027, 1, 2)]
+    schedule = {date(2026, 12, 31): {"T1", "T2"}, date(2027, 1, 2): {"T1", "T2"}}
+
+    res = find_streaming_targets(
+        my_roster=my_roster,
+        all_rosters={"me": my_roster},
+        stats_by_name=stats,
+        injuries_by_name=injuries,
+        schedule_by_date=schedule,
+        window_days=window,
+        active_limits={"G": 2, "C": 2},
+        player_positions_by_name={"waiver opt": ("C",)},
+        claims_remaining=1,
+        pending_claims_count=1,
+    )
+
+    assert res.usable_claims == 0
+    assert res.chain_steps == []
+    assert res.dropped_player_name == "Injured Streamer"
+    assert res.dropped_player_marginal_pts == 0.0
+    assert any("0 usable streaming claims remaining" in w for w in res.drop_warnings)

@@ -101,10 +101,11 @@ fantrax-nba playoff-sim --model-streaming           # Fold manager waiver-stream
 fantrax-nba playoff-sim [--seeds "T1,T2,T3,T4,T5,T6"] [--playoff-periods 19,20,21] [--fppg-source blended|recent|season]
 
 # Waiver-Wire Streaming Optimizer
-fantrax-nba stream-finder                           # Map open active slot-days & top streamers for current matchup week
+fantrax-nba stream-finder                           # Map open active slot-days & top streamers within remaining weekly claims
+fantrax-nba stream-finder --reserve-claims 1        # Reserve extra weekly claims on top of auto-detected pending claims
 fantrax-nba stream-finder --slots 2 --adds 4        # Optimize 2 concurrent streaming spots across 4 weekly adds
 fantrax-nba stream-finder --period 12 --adds 3      # Plan a 3-add streaming chain for an upcoming scoring period
-fantrax-nba stream-finder [--drop "Vucevic,Fears"] [--max-drop-fppg 28] [--pos F] [--fppg-source recent|season|blended]
+fantrax-nba stream-finder [--drop "Vucevic,Fears"] [--max-drop-fppg 28] [--claims-remaining 2] [--ignore-pending] [--pos F]
 
 # Long-Term Waiver Wire Talent Hunter
 fantrax-nba waiver-hunter                           # Hunt role surges, ramps, usage bumps, value adds & injury stashes

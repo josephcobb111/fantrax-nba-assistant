@@ -395,6 +395,26 @@ class FantraxClient:
 
         return trends
 
+    def get_team_claim_budget(self, league_id: str, team_id: str) -> dict[str, Any]:
+        """Fetch weekly claims remaining and pending waiver/FA transactions via fxpa/req.
+
+        Batches `getTeamRosterInfo` (which exposes `Claims Remaining (Week)`) and
+        `getPendingTransactions` in a single RPC request. Requires `self.cookie`.
+        """
+        if not self.cookie:
+            raise FantraxAuthError("Weekly claim budget and pending claims require FANTRAX_COOKIE in .env.")
+
+        responses = self._fxpa_request(
+            league_id,
+            [
+                {"method": "getTeamRosterInfo", "data": {"teamId": team_id}},
+                {"method": "getPendingTransactions", "data": {"teamId": team_id}},
+            ],
+        )
+        roster_resp = responses[0] if len(responses) > 0 and isinstance(responses[0], dict) else {}
+        pending_resp = responses[1] if len(responses) > 1 and isinstance(responses[1], dict) else {}
+        return parse_fxpa_claim_budget(roster_resp, pending_resp)
+
     def list_teams(self, league_id: str) -> list[tuple[str, str]]:
         """Return a list of (team_id, team_name) tuples for all teams in the league."""
         if self.uses_web_api:
@@ -1011,3 +1031,96 @@ def parse_fxea_matchups(
             matchups_by_period[period_num] = pairs
 
     return matchups_by_period, has_league_median, last_reg
+
+
+def parse_fxpa_claim_budget(
+    roster_resp: dict[str, Any],
+    pending_resp: dict[str, Any],
+) -> dict[str, Any]:
+    """Parse weekly claims remaining and pending claims from Fantrax fxpa responses.
+
+    Returns a dictionary containing:
+      - `claims_remaining`: `int | None` from `Claims Remaining (Week)` (or None if unlimited/missing)
+      - `pending_claim_slots`: `int` number of distinct claim slots reserved by pending transactions
+      - `pending_claims`: list of dicts (`claim_name`, `drop_name`, `claim_type`, `group`, `date_submitted`)
+      - `pending_claim_names`: list of player names currently being claimed
+      - `pending_drop_names`: list of player names slated to be dropped by pending claims
+    """
+    claims_remaining: int | None = None
+    misc = roster_resp.get("miscData") if isinstance(roster_resp, dict) else None
+    tx_info = misc.get("transactionInfo") if isinstance(misc, dict) else None
+    info_rows = tx_info.get("info") if isinstance(tx_info, dict) else None
+    if isinstance(info_rows, list):
+        for row in info_rows:
+            if not isinstance(row, dict):
+                continue
+            name = str(row.get("name") or "").strip().lower()
+            desc = str(row.get("description") or "").strip().lower()
+            if "claims remaining" in name and ("week" in name or "period" in name or "week" in desc):
+                val = _safe_int(row.get("value"))
+                if val is not None:
+                    claims_remaining = val
+                    break
+        if claims_remaining is None:
+            for row in info_rows:
+                if not isinstance(row, dict):
+                    continue
+                name = str(row.get("name") or "").strip().lower()
+                if "claims remaining" in name:
+                    val = _safe_int(row.get("value"))
+                    if val is not None:
+                        claims_remaining = val
+                        break
+
+    pending_claims: list[dict[str, Any]] = []
+    pending_claim_names: list[str] = []
+    pending_drop_names: list[str] = []
+    distinct_slot_keys: set[str] = set()
+
+    tables = pending_resp.get("tables") if isinstance(pending_resp, dict) else None
+    if isinstance(tables, list):
+        for table in tables:
+            if not isinstance(table, dict):
+                continue
+            claim_type = str(table.get("claimTypeShort") or table.get("claimType") or "CLAIM").strip()
+            for tx in table.get("txSets") or []:
+                if not isinstance(tx, dict):
+                    continue
+                raw_claim_scorer = tx.get("claimScorer")
+                raw_drop_scorer = tx.get("dropOrMoveScorer")
+                claim_scorer = raw_claim_scorer if isinstance(raw_claim_scorer, dict) else {}
+                drop_scorer = raw_drop_scorer if isinstance(raw_drop_scorer, dict) else {}
+                claim_name = str(claim_scorer.get("name") or claim_scorer.get("shortName") or "").strip()
+                drop_name = str(drop_scorer.get("name") or drop_scorer.get("shortName") or "").strip()
+                drop_id = str(tx.get("dropOrMoveScorerId") or drop_scorer.get("scorerId") or "").strip()
+                tx_id = str(tx.get("txSetId") or tx.get("claimTxId") or claim_name).strip()
+                group_num = _safe_int(tx.get("group"))
+                date_sub = str(tx.get("dateSubmittedShort") or tx.get("dateSubmitted") or "").strip()
+
+                if not claim_name:
+                    continue
+                pending_claims.append(
+                    {
+                        "claim_name": claim_name,
+                        "drop_name": drop_name,
+                        "claim_type": claim_type,
+                        "group": group_num,
+                        "date_submitted": date_sub,
+                    }
+                )
+                if claim_name not in pending_claim_names:
+                    pending_claim_names.append(claim_name)
+                if drop_name and drop_name not in pending_drop_names:
+                    pending_drop_names.append(drop_name)
+
+                # Multiple conditional backup claims dropping the SAME player can only execute once -> 1 reserved slot
+                slot_key = f"drop:{drop_id}" if drop_id else f"open:{tx_id}"
+                distinct_slot_keys.add(slot_key)
+
+    return {
+        "claims_remaining": claims_remaining,
+        "pending_claim_slots": len(distinct_slot_keys),
+        "pending_claims": pending_claims,
+        "pending_claim_names": pending_claim_names,
+        "pending_drop_names": pending_drop_names,
+    }

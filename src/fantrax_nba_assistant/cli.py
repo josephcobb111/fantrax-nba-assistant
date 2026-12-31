@@ -302,6 +302,23 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Include Day-To-Day / Questionable free agents in candidate pool",
     )
+    p_str.add_argument(
+        "--claims-remaining",
+        type=int,
+        default=None,
+        help="Override remaining weekly claims (default: auto-fetched from Fantrax for the current week)",
+    )
+    p_str.add_argument(
+        "--reserve-claims",
+        type=int,
+        default=0,
+        help="Reserve N additional weekly claims on top of auto-detected pending waiver transactions (default: 0)",
+    )
+    p_str.add_argument(
+        "--ignore-pending",
+        action="store_true",
+        help="Do not deduct pending Fantrax waiver claims from usable streaming adds",
+    )
 
     # waiver-hunter
     p_hunt = subparsers.add_parser(
@@ -1129,10 +1146,11 @@ def cmd_stream_finder(
     top: int = 15,
     fppg_source: str = "recent",
     include_dtd: bool = False,
+    claims_remaining: int | None = None,
+    reserve_claims: int = 0,
+    ignore_pending: bool = False,
 ) -> int:
     """Identify optimal waiver-wire streamers for your exact open active slots."""
-    from datetime import date, timedelta
-
     league_id = _require_league_id(cfg)
     league_info = fantrax.get_league_info(league_id) if not fantrax.uses_web_api else None
     players_by_id = fantrax.get_nba_players() if not fantrax.uses_web_api else None
@@ -1171,31 +1189,61 @@ def cmd_stream_finder(
     today = date.today()
     window_days: list[date] = []
     window_label = ""
-    if days is not None and days > 0:
-        window_days = [today + timedelta(days=offset) for offset in range(days)]
-    elif isinstance(league_info, dict):
+    current_period_num: int | None = None
+    chosen_period: int | None = period
+    if isinstance(league_info, dict):
         scoring_periods = parse_fxea_scoring_periods(league_info)
-        chosen_period: int | None = period
-        if chosen_period is None:
-            for p_num, (start_d, end_d) in sorted(scoring_periods.items()):
-                if start_d <= today < end_d:
-                    chosen_period = p_num
-                    break
+        for p_num, (start_d, end_d) in sorted(scoring_periods.items()):
+            if start_d <= today < end_d:
+                current_period_num = p_num
+                break
+        if days is not None and days > 0:
+            window_days = [today + timedelta(days=offset) for offset in range(days)]
+        else:
             if chosen_period is None:
-                for p_num, (start_d, _) in sorted(scoring_periods.items()):
-                    if start_d >= today:
-                        chosen_period = p_num
-                        break
-        if chosen_period is not None and chosen_period in scoring_periods:
-            start_d, end_d = scoring_periods[chosen_period]
-            eff_start = max(start_d, today) if period is None else start_d
-            n_days = max(1, (end_d - eff_start).days)
-            window_days = [eff_start + timedelta(days=offset) for offset in range(n_days)]
-            last_d = window_days[-1]
-            window_label = f"P{chosen_period}: {eff_start.strftime('%b')} {eff_start.day}-{last_d.strftime('%b')} {last_d.day}"
+                chosen_period = current_period_num
+                if chosen_period is None:
+                    for p_num, (start_d, _) in sorted(scoring_periods.items()):
+                        if start_d >= today:
+                            chosen_period = p_num
+                            break
+            if chosen_period is not None and chosen_period in scoring_periods:
+                start_d, end_d = scoring_periods[chosen_period]
+                eff_start = max(start_d, today) if (period is None or chosen_period == current_period_num) else start_d
+                n_days = max(1, (end_d - eff_start).days)
+                window_days = [eff_start + timedelta(days=offset) for offset in range(n_days)]
+                last_d = window_days[-1]
+                window_label = f"P{chosen_period}: {eff_start.strftime('%b')} {eff_start.day}-{last_d.strftime('%b')} {last_d.day}"
+    elif days is not None and days > 0:
+        window_days = [today + timedelta(days=offset) for offset in range(days)]
 
     if not window_days:
         window_days = [today + timedelta(days=offset) for offset in range(7)]
+
+    # Auto-fetch weekly Claims Remaining & pending waiver transactions for the current week
+    eff_claims_remaining = claims_remaining
+    pending_slots = 0
+    pending_details: list[str] = []
+    pending_claim_names: list[str] = []
+    pending_drop_names: list[str] = []
+    is_current_week = (period is None) or (current_period_num is not None and chosen_period == current_period_num)
+    if is_current_week and cfg.fantrax_cookie:
+        try:
+            fxpa_client = FantraxClient(cookie=cfg.fantrax_cookie)
+            budget = fxpa_client.get_team_claim_budget(league_id, my_team_id)
+            if eff_claims_remaining is None:
+                eff_claims_remaining = budget.get("claims_remaining")
+            if not ignore_pending:
+                pending_slots = int(budget.get("pending_claim_slots") or 0)
+                pending_claim_names = list(budget.get("pending_claim_names") or [])
+                pending_drop_names = list(budget.get("pending_drop_names") or [])
+                for pc in budget.get("pending_claims") or []:
+                    c_name = str(pc.get("claim_name") or "").strip()
+                    d_name = str(pc.get("drop_name") or "").strip()
+                    if c_name:
+                        pending_details.append(f"{c_name} (drop {d_name})" if d_name else c_name)
+        except (FantraxAuthError, FantraxAPIError) as exc:
+            print(f"Note: skipping Fantrax weekly claim budget ({exc})", file=sys.stderr)
 
     season = cfg.analysis.resolved_season()
     stats_by_name = nba_stats.get_recent_player_stats(
@@ -1224,6 +1272,12 @@ def cmd_stream_finder(
         max_drop_fppg=max_drop_fppg,
         top=top,
         include_dtd=include_dtd,
+        claims_remaining=eff_claims_remaining,
+        pending_claims_count=pending_slots,
+        reserve_claims=reserve_claims,
+        pending_claim_details=pending_details or None,
+        pending_claim_names=pending_claim_names or None,
+        pending_drop_names=pending_drop_names or None,
     )
     print(format_stream_finder_report(result))
     return 0
@@ -1523,6 +1577,9 @@ def main(argv: list[str] | None = None) -> int:
                 top=args.top,
                 fppg_source=args.fppg_source,
                 include_dtd=args.include_dtd,
+                claims_remaining=args.claims_remaining,
+                reserve_claims=args.reserve_claims,
+                ignore_pending=args.ignore_pending,
             )
 
         if args.command == "waiver-hunter":
