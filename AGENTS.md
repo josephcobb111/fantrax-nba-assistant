@@ -70,7 +70,7 @@ This file provides repository instructions and architectural context for coding 
   - `notifier.py`: `IMessageNotifier` (macOS `osascript` with `argv` passing), `EmailNotifier` (stdlib `smtplib` STARTTLS/SSL with Gmail defaults), `TwilioSMSNotifier` (REST API via `requests`), and `ConsoleNotifier` (`--dry-run`).
   - `_version.py`, `_git_version.py`, `versioneer.py`: Package versioning (`cookiecutter-pypackage` convention).
 - `tests/`: Pytest unit & quality test suite (41+ tests), including `test_dependencies.py` and `test_flake8.py`.
-- `.github/workflows/`: Scheduled GitHub Actions workflows (`injury-check.yml` every 2h with `actions/cache/restore`+`save` for `state/`, and `weekly-lineup.yml` Mondays 14:00 UTC) using `NOTIFY_CHANNEL=email` and GitHub Secrets.
+- `.github/workflows/`: Scheduled GitHub Actions workflows (`injury-check.yml` every 15m during NBA pre-tipoff/game windows & every 3h off-hours with `actions/cache/restore`+`save` for `state/`, and `weekly-lineup.yml` Mondays 14:00 UTC) using `NOTIFY_CHANNEL=email` and GitHub Secrets.
 - `scripts/`: Example macOS `launchd` `.plist.example` templates for weekly lineup heartbeats and periodic injury monitoring.
 - `docs/`: Sphinx + MyST + Furo documentation (`docs/source/`).
 - `conda_recipe/meta.yaml`, `environment.yml`, `requirements.txt`: Dependency specs (must stay strictly aligned).

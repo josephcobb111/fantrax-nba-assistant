@@ -2,8 +2,13 @@ name: Fantrax NBA Injury Monitor
 
 on:
   schedule:
-    # Run every 2 hours (UTC); alerts are only emailed when a rostered player's status changes
-    - cron: "0 */2 * * *"
+    # Every 15 min during NBA pre-tipoff & game windows (3:00-11:00 PM EST / 4:00 PM-12:00 AM EDT), staggered off :00
+    - cron: "7,22,37,52 0-3,20-23 * * *"
+    # Every 15 min for Sat/Sun matinee games (10:00 AM-3:00 PM EST / 11:00 AM-4:00 PM EDT)
+    - cron: "7,22,37,52 15-19 * * 0,6"
+    # Every 3 hours during off-hours (overnight & weekday mornings)
+    - cron: "7 6,9,12,15,18 * * 1-5"
+    - cron: "7 6,9,12 * * 0,6"
   workflow_dispatch:
     inputs:
       dry_run:

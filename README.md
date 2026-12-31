@@ -123,7 +123,7 @@ fantrax-nba trade-finder [--team "Buddies"] [--min-my-gain 10] [--min-opp-gain 0
 
 Two scheduled GitHub Actions workflows are included in `.github/workflows/`:
 
-1. **Injury Monitor (`.github/workflows/injury-check.yml`):** Runs every **2 hours**, persists `state/injury_state.json` via GitHub Actions Cache (nothing committed to the repo), and emails you only when a rostered player's injury status changes.
+1. **Injury Monitor (`.github/workflows/injury-check.yml`):** Runs every **15 minutes** during NBA pre-tipoff/game windows (daily 3–11 PM EST + weekend matinees) and every **3 hours** off-hours, persists `state/injury_state.json` via GitHub Actions Cache (nothing committed to the repo), and emails you only when a rostered player's injury status changes.
 2. **Weekly Lineup Check (`.github/workflows/weekly-lineup.yml`):** Runs every **Monday at 14:00 UTC** (9:00 AM EST / 10:00 AM EDT) and emails a weekly lineup audit (`--always-notify`).
 
 ### Setup (Settings → Secrets and variables → Actions → New repository secret)
